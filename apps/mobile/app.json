@@ -32,7 +32,13 @@
         }
       ],
       "expo-sqlite",
-      "@sentry/react-native",
+      [
+        "@sentry/react-native",
+        {
+          "organization": "victor-catharina",
+          "project": "notacerta-mobile"
+        }
+      ],
       "expo-status-bar"
     ]
   }
