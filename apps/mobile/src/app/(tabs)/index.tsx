@@ -31,6 +31,10 @@ export default function HomeScreen() {
   const { identity, signOut } = useAuth();
   const {
     isLoading,
+    initError,
+    retryInit,
+    pendingSyncCount,
+    retryPendingCloudSync,
     stores,
     receipts,
     items,
@@ -86,6 +90,20 @@ export default function HomeScreen() {
     );
   }
 
+  if (initError) {
+    return (
+      <SafeAreaView style={styles.loadingContainer}>
+        <View style={styles.errorBox}>
+          <Text style={styles.errorTitle}>Não foi possível abrir os dados locais</Text>
+          <Text style={styles.errorSub}>{initError}</Text>
+          <Pressable onPress={() => void retryInit()} style={styles.retryBtn}>
+            <Text style={styles.retryBtnText}>Tentar novamente</Text>
+          </Pressable>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.safeArea} edges={["top"]}>
       <ScrollView
@@ -117,11 +135,22 @@ export default function HomeScreen() {
         <View style={styles.heroCard}>
           <View style={styles.heroTop}>
             <Text style={styles.heroSubtitle}>Total acumulado</Text>
-            <View style={styles.syncBadge}>
-              <Text style={styles.syncBadgeText}>
-                {identity ? "Cloud Sync · Supabase" : "Modo Demo Local"}
-              </Text>
-            </View>
+            {identity && pendingSyncCount > 0 ? (
+              <Pressable
+                onPress={() => void retryPendingCloudSync()}
+                style={[styles.syncBadge, styles.syncBadgeWarn]}
+              >
+                <Text style={styles.syncBadgeWarnText}>
+                  Sync pendente ({pendingSyncCount}) · Tocar
+                </Text>
+              </Pressable>
+            ) : (
+              <View style={styles.syncBadge}>
+                <Text style={styles.syncBadgeText}>
+                  {identity ? "Cloud Sync · Supabase" : "Modo Demo Local"}
+                </Text>
+              </View>
+            )}
           </View>
           <Text style={styles.heroTotal}>{formatCurrency(summary.totalAmount)}</Text>
           <View style={styles.heroMetricsRow}>
@@ -233,6 +262,13 @@ const styles = StyleSheet.create({
   heroSubtitle: { fontSize: 12, fontWeight: "500", color: tokens.colors.brand.mintMuted },
   syncBadge: { backgroundColor: tokens.colors.brand.primary, borderRadius: tokens.radius.full, paddingHorizontal: 9, paddingVertical: 3 },
   syncBadgeText: { fontSize: 10, fontWeight: "700", color: tokens.colors.semantic.successSoft },
+  syncBadgeWarn: { backgroundColor: tokens.colors.semantic.warningSoft },
+  syncBadgeWarnText: { fontSize: 10, fontWeight: "700", color: "#92400E" },
+  errorBox: { padding: 24, alignItems: "center", gap: 10, maxWidth: 320 },
+  errorTitle: { fontSize: 17, fontWeight: "800", color: tokens.colors.text.primary, textAlign: "center" },
+  errorSub: { fontSize: 12.5, color: tokens.colors.text.secondary, textAlign: "center" },
+  retryBtn: { marginTop: 6, backgroundColor: tokens.colors.brand.primary, borderRadius: 12, paddingHorizontal: 18, paddingVertical: 10 },
+  retryBtnText: { color: "#FFFFFF", fontSize: 13.5, fontWeight: "700" },
   heroTotal: { fontSize: 30, fontWeight: "800", color: "#FFFFFF" },
   heroMetricsRow: { flexDirection: "row", gap: 8 },
   metricBox: { flex: 1, backgroundColor: tokens.colors.brand.tint, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 7 },

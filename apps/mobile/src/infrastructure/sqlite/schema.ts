@@ -75,7 +75,18 @@ CREATE TABLE IF NOT EXISTS pending_extractions (
   captured_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pending_cloud_sync (
+  id TEXT PRIMARY KEY,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_receipts_access_key ON receipts(access_key);
 CREATE INDEX IF NOT EXISTS idx_items_receipt ON receipt_items(receipt_id);
 CREATE INDEX IF NOT EXISTS idx_items_canonical ON receipt_items(canonical_key);
+CREATE INDEX IF NOT EXISTS idx_pending_cloud_sync_updated ON pending_cloud_sync(updated_at);
 `;

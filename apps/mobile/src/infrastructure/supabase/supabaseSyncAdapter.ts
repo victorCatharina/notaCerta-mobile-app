@@ -53,7 +53,13 @@ export class SupabaseSyncAdapter {
       throw new Error(recErr?.message ?? "Erro ao sincronizar nota fiscal.");
     }
 
-    await supabase.from("receipt_items").delete().eq("receipt_id", receiptRow.id);
+    const { error: delErr } = await supabase
+      .from("receipt_items")
+      .delete()
+      .eq("receipt_id", receiptRow.id);
+    if (delErr) {
+      throw new Error(delErr.message);
+    }
 
     if (items.length > 0) {
       const { error: itemsErr } = await supabase.from("receipt_items").insert(
@@ -78,7 +84,7 @@ export class SupabaseSyncAdapter {
   }
 
   async syncShoppingItem(userId: string, item: ShoppingListItem): Promise<void> {
-    await supabase.from("shopping_list_items").insert({
+    const { error } = await supabase.from("shopping_list_items").insert({
       user_id: userId,
       canonical_key: item.canonicalKey,
       label: item.label,
@@ -86,5 +92,8 @@ export class SupabaseSyncAdapter {
       unit: item.unit,
       checked: item.checked,
     });
+    if (error) {
+      throw new Error(error.message);
+    }
   }
 }

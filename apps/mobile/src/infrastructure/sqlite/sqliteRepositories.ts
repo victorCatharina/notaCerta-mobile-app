@@ -24,6 +24,11 @@ import {
   ReceiptSnapshot,
 } from "../../domain/ports/IReceiptRepository";
 import { IShoppingListRepository } from "../../domain/ports/IShoppingListRepository";
+import {
+  ISyncQueueRepository,
+  PendingCloudSyncItem,
+} from "../../domain/ports/ISyncQueueRepository";
+import { telemetry } from "../telemetry/telemetryService";
 import { SQLITE_SCHEMA_DDL } from "./schema";
 
 let sharedDbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -38,6 +43,11 @@ async function getSqliteDb(): Promise<SQLite.SQLiteDatabase> {
         return db;
       } catch (err) {
         sharedDbPromise = null;
+        telemetry.captureException(err, {
+          area: "sqlite",
+          eventName: "sqlite_error",
+          extra: { op: "openDatabase" },
+        });
         throw err;
       }
     })();
@@ -51,9 +61,18 @@ async function runInTransaction<T>(
   const db = await getSqliteDb();
   const next = transactionQueue.then(async () => {
     let result!: T;
-    await db.withTransactionAsync(async () => {
-      result = await task(db);
-    });
+    try {
+      await db.withTransactionAsync(async () => {
+        result = await task(db);
+      });
+    } catch (err) {
+      telemetry.captureException(err, {
+        area: "sqlite",
+        eventName: "sqlite_error",
+        extra: { op: "transaction" },
+      });
+      throw err;
+    }
     return result;
   });
   transactionQueue = next.then(
@@ -423,21 +442,121 @@ export class SqliteOfflineQueueRepository implements IOfflineQueueRepository {
   }
 }
 
+export class MemorySyncQueueRepository implements ISyncQueueRepository {
+  private items: PendingCloudSyncItem[] = [];
+  async init(): Promise<void> {}
+  async getAll(): Promise<PendingCloudSyncItem[]> {
+    return [...this.items];
+  }
+  async upsert(item: PendingCloudSyncItem): Promise<void> {
+    const idx = this.items.findIndex((i) => i.id === item.id);
+    if (idx >= 0) {
+      this.items[idx] = item;
+    } else {
+      this.items.push(item);
+    }
+  }
+  async markFailed(id: string, lastError: string): Promise<void> {
+    this.items = this.items.map((i) =>
+      i.id === id
+        ? {
+            ...i,
+            retryCount: i.retryCount + 1,
+            lastError,
+            updatedAt: new Date().toISOString(),
+          }
+        : i
+    );
+  }
+  async remove(id: string): Promise<void> {
+    this.items = this.items.filter((i) => i.id !== id);
+  }
+}
+
+export class SqliteSyncQueueRepository implements ISyncQueueRepository {
+  async init(): Promise<void> {
+    await getSqliteDb();
+  }
+
+  async getAll(): Promise<PendingCloudSyncItem[]> {
+    const db = await getSqliteDb();
+    const rows = await db.getAllAsync<{
+      id: string;
+      entity_type: PendingCloudSyncItem["entityType"];
+      entity_id: string;
+      payload_json: string;
+      retry_count: number;
+      last_error: string | null;
+      updated_at: string;
+    }>(
+      "SELECT id, entity_type, entity_id, payload_json, retry_count, last_error, updated_at FROM pending_cloud_sync ORDER BY updated_at ASC"
+    );
+
+    return rows.map((r) => ({
+      id: r.id,
+      entityType: r.entity_type,
+      entityId: r.entity_id,
+      payloadJson: r.payload_json,
+      retryCount: r.retry_count,
+      lastError: r.last_error,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  async upsert(item: PendingCloudSyncItem): Promise<void> {
+    const db = await getSqliteDb();
+    await db.runAsync(
+      `INSERT INTO pending_cloud_sync (id, entity_type, entity_id, payload_json, retry_count, last_error, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         retry_count = excluded.retry_count,
+         last_error = excluded.last_error,
+         updated_at = excluded.updated_at`,
+      [
+        item.id,
+        item.entityType,
+        item.entityId,
+        item.payloadJson,
+        item.retryCount,
+        item.lastError,
+        item.updatedAt,
+      ]
+    );
+  }
+
+  async markFailed(id: string, lastError: string): Promise<void> {
+    const db = await getSqliteDb();
+    await db.runAsync(
+      "UPDATE pending_cloud_sync SET retry_count = retry_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
+      [lastError, new Date().toISOString(), id]
+    );
+  }
+
+  async remove(id: string): Promise<void> {
+    const db = await getSqliteDb();
+    await db.runAsync("DELETE FROM pending_cloud_sync WHERE id = ?", [id]);
+  }
+}
+
 export function createRepositories(): {
   receiptRepo: IReceiptRepository;
   shoppingListRepo: IShoppingListRepository;
   offlineQueueRepo: IOfflineQueueRepository;
+  syncQueueRepo: ISyncQueueRepository;
 } {
   if (Platform.OS === "web") {
     return {
       receiptRepo: new MemoryReceiptRepository(),
       shoppingListRepo: new MemoryShoppingListRepository(),
       offlineQueueRepo: new MemoryOfflineQueueRepository(),
+      syncQueueRepo: new MemorySyncQueueRepository(),
     };
   }
   return {
     receiptRepo: new SqliteReceiptRepository(),
     shoppingListRepo: new SqliteShoppingListRepository(),
     offlineQueueRepo: new SqliteOfflineQueueRepository(),
+    syncQueueRepo: new SqliteSyncQueueRepository(),
   };
 }

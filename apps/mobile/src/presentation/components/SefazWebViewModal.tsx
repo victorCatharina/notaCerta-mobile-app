@@ -7,14 +7,24 @@ import { tokens } from "../theme/tokens";
 export interface SefazWebViewSession {
   id: number;
   url: string;
+  requestId?: string;
+}
+
+export interface SefazWebViewTelemetryMeta {
+  wasPromoted: boolean;
+  promoteReason: "captcha" | "slow" | null;
+  captureMethod: "auto" | "manual" | null;
+  statusCode?: number;
+  nativeErrorCode?: number;
+  nativeErrorDesc?: string;
 }
 
 export type SefazWebViewResult =
-  | { kind: "html"; html: string }
-  | { kind: "not_found"; message: string }
-  | { kind: "blocked"; message: string }
-  | { kind: "network_error"; message: string }
-  | { kind: "cancelled" };
+  | { kind: "html"; html: string; meta: SefazWebViewTelemetryMeta }
+  | { kind: "not_found"; message: string; meta: SefazWebViewTelemetryMeta }
+  | { kind: "blocked"; message: string; meta: SefazWebViewTelemetryMeta }
+  | { kind: "network_error"; message: string; meta: SefazWebViewTelemetryMeta }
+  | { kind: "cancelled"; meta: SefazWebViewTelemetryMeta };
 
 const HIDDEN_PROMOTE_TIMEOUT_MS = 8000;
 const HARD_TIMEOUT_MS = 90000;
@@ -140,12 +150,24 @@ export function SefazWebViewModal({
 }) {
   const webViewRef = useRef<WebView<unknown> | null>(null);
   const settledRef = useRef(false);
+  const wasPromotedRef = useRef(false);
+  const promoteReasonRef = useRef<"captcha" | "slow" | null>(null);
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
 
   const [mode, setMode] = useState<"hidden" | "visible">("hidden");
   const [statusReason, setStatusReason] = useState<"loading" | "captcha" | "slow">(
     "loading"
+  );
+
+  const buildMeta = useCallback(
+    (overrides?: Partial<SefazWebViewTelemetryMeta>): SefazWebViewTelemetryMeta => ({
+      wasPromoted: wasPromotedRef.current,
+      promoteReason: promoteReasonRef.current,
+      captureMethod: null,
+      ...overrides,
+    }),
+    []
   );
 
   const finish = useCallback((result: SefazWebViewResult) => {
@@ -158,11 +180,17 @@ export function SefazWebViewModal({
     if (!session) return;
 
     settledRef.current = false;
+    wasPromotedRef.current = false;
+    promoteReasonRef.current = null;
     setMode("hidden");
     setStatusReason("loading");
 
     const promoteTimer = setTimeout(() => {
       if (settledRef.current) return;
+      wasPromotedRef.current = true;
+      if (!promoteReasonRef.current) {
+        promoteReasonRef.current = "slow";
+      }
       setMode("visible");
       setStatusReason((prev) => (prev === "captcha" ? "captcha" : "slow"));
     }, HIDDEN_PROMOTE_TIMEOUT_MS);
@@ -171,6 +199,7 @@ export function SefazWebViewModal({
       finish({
         kind: "network_error",
         message: "Tempo limite excedido ao aguardar o portal da SEFAZ.",
+        meta: buildMeta({ nativeErrorDesc: "hard_timeout" }),
       });
     }, HARD_TIMEOUT_MS);
 
@@ -178,7 +207,7 @@ export function SefazWebViewModal({
       clearTimeout(promoteTimer);
       clearTimeout(hardTimer);
     };
-  }, [session, finish]);
+  }, [session, finish, buildMeta]);
 
   if (!session) return null;
 
@@ -196,12 +225,20 @@ export function SefazWebViewModal({
 
     if (parsed.type === "RECEIPT_READY" || parsed.type === "MANUAL_CAPTURE") {
       if (parsed.html && parsed.html.trim().length > 0) {
-        finish({ kind: "html", html: parsed.html });
+        finish({
+          kind: "html",
+          html: parsed.html,
+          meta: buildMeta({
+            captureMethod: parsed.type === "MANUAL_CAPTURE" ? "manual" : "auto",
+          }),
+        });
       }
       return;
     }
 
     if (parsed.type === "NEEDS_INTERACTION") {
+      wasPromotedRef.current = true;
+      promoteReasonRef.current = "captcha";
       setStatusReason("captcha");
       setMode("visible");
       return;
@@ -211,6 +248,7 @@ export function SefazWebViewModal({
       finish({
         kind: "not_found",
         message: "A SEFAZ informou que esta nota fiscal não foi encontrada.",
+        meta: buildMeta(),
       });
       return;
     }
@@ -219,6 +257,7 @@ export function SefazWebViewModal({
       finish({
         kind: "blocked",
         message: "A consulta foi bloqueada pelo portal da SEFAZ.",
+        meta: buildMeta(),
       });
     }
   };
@@ -249,7 +288,7 @@ export function SefazWebViewModal({
                 <Text style={styles.captureBtnText}>Capturar</Text>
               </Pressable>
               <Pressable
-                onPress={() => finish({ kind: "cancelled" })}
+                onPress={() => finish({ kind: "cancelled", meta: buildMeta() })}
                 style={styles.cancelBtn}
               >
                 <Text style={styles.cancelBtnText}>Cancelar</Text>
@@ -275,17 +314,30 @@ export function SefazWebViewModal({
           webViewRef.current?.injectJavaScript(DOM_WATCHER_SCRIPT);
         }}
         onMessage={handleMessage}
-        onError={() => {
+        onError={(syntheticEvent) => {
+          const { code, description } = syntheticEvent.nativeEvent;
           finish({
             kind: "network_error",
             message: "Não foi possível carregar o portal da SEFAZ no aparelho.",
+            meta: buildMeta({
+              nativeErrorCode: code,
+              nativeErrorDesc: description,
+            }),
           });
         }}
         onHttpError={(syntheticEvent) => {
-          if (syntheticEvent.nativeEvent.statusCode === 404) {
+          const statusCode = syntheticEvent.nativeEvent.statusCode;
+          if (statusCode === 404) {
             finish({
               kind: "not_found",
               message: "Nota fiscal não encontrada no portal da SEFAZ.",
+              meta: buildMeta({ statusCode }),
+            });
+          } else if (statusCode === 403 || statusCode === 429) {
+            finish({
+              kind: "blocked",
+              message: `O portal da SEFAZ retornou bloqueio (HTTP ${statusCode}).`,
+              meta: buildMeta({ statusCode }),
             });
           }
         }}

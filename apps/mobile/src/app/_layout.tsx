@@ -1,12 +1,47 @@
 import React, { useEffect } from "react";
-import { Stack, useRouter, useSegments } from "expo-router";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import { ErrorBoundaryProps, Stack, useRouter, useSegments } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
+import { scrubSensitiveText } from "@notacerta/shared";
 import { AuthProvider, useAuth } from "../application/AuthContext";
 import { DataProvider } from "../application/DataContext";
 import { DraftReceiptProvider } from "../application/DraftReceiptContext";
 import { SefazWebViewProvider } from "../application/SefazWebViewContext";
+import {
+  initSentry,
+  wrapWithSentry,
+} from "../infrastructure/telemetry/sentryConfig";
+import { telemetry } from "../infrastructure/telemetry/telemetryService";
 import { tokens } from "../presentation/theme/tokens";
+
+initSentry();
+
+export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
+  useEffect(() => {
+    telemetry.captureException(error, {
+      area: "error_boundary",
+      severity: "fatal",
+      eventName: "app_error_boundary",
+    });
+  }, [error]);
+
+  return (
+    <SafeAreaProvider>
+      <View style={ebStyles.container}>
+        <Text style={ebStyles.title}>Algo deu errado</Text>
+        <Text style={ebStyles.message}>
+          {__DEV__
+            ? scrubSensitiveText(error.message)
+            : "Ocorreu um erro inesperado. Seus dados salvos localmente continuam seguros."}
+        </Text>
+        <Pressable onPress={retry} style={ebStyles.button}>
+          <Text style={ebStyles.buttonText}>Tentar novamente</Text>
+        </Pressable>
+      </View>
+    </SafeAreaProvider>
+  );
+}
 
 function RootNavigator() {
   const { identity, isDemoMode, isAuthReady } = useAuth();
@@ -43,7 +78,7 @@ function RootNavigator() {
   );
 }
 
-export default function RootLayout() {
+function RootLayout() {
   return (
     <SafeAreaProvider>
       <AuthProvider>
@@ -58,3 +93,39 @@ export default function RootLayout() {
     </SafeAreaProvider>
   );
 }
+
+export default wrapWithSentry(RootLayout);
+
+const ebStyles = StyleSheet.create({
+  container: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 24,
+    gap: 12,
+    backgroundColor: tokens.colors.bg.canvas,
+  },
+  title: {
+    fontSize: 20,
+    fontWeight: "800",
+    color: tokens.colors.text.primary,
+  },
+  message: {
+    fontSize: 13.5,
+    color: tokens.colors.text.secondary,
+    textAlign: "center",
+    lineHeight: 20,
+  },
+  button: {
+    marginTop: 8,
+    backgroundColor: tokens.colors.brand.primary,
+    borderRadius: 12,
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+  },
+  buttonText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+});

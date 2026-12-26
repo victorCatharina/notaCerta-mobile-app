@@ -31,7 +31,9 @@
           "cameraPermission": "Permitir acesso à câmera para ler o QR Code de notas fiscais (NFC-e)."
         }
       ],
-      "expo-sqlite"
+      "expo-sqlite",
+      "@sentry/react-native",
+      "expo-status-bar"
     ]
   }
 }

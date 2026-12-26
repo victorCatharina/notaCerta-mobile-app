@@ -8,6 +8,7 @@ import {
   normalizeProductName,
 } from "@notacerta/shared";
 import { INfceExtractorGateway } from "../../domain/ports/INfceExtractorGateway";
+import { telemetry } from "../telemetry/telemetryService";
 import { supabase } from "./client";
 
 export class NfceGatewayError extends Error {
@@ -16,17 +17,25 @@ export class NfceGatewayError extends Error {
       | ExtractNfceErrorCode
       | "NETWORK_ERROR"
       | "CLIENT_CANCELLED",
-    message: string
+    message: string,
+    public readonly requestId?: string
   ) {
     super(message);
     this.name = "NfceGatewayError";
   }
 }
 
-async function parseFunctionInvokeError(error: unknown): Promise<NfceGatewayError> {
+async function parseFunctionInvokeError(
+  error: unknown,
+  fallbackRequestId?: string
+): Promise<NfceGatewayError> {
   const errObj = error as { message?: string; context?: unknown } | null;
   const ctx = errObj?.context as
-    | { clone?: () => { json: () => Promise<unknown> }; json?: () => Promise<unknown> }
+    | {
+        status?: number;
+        clone?: () => { json: () => Promise<unknown> };
+        json?: () => Promise<unknown>;
+      }
     | undefined;
 
   if (ctx && (typeof ctx.clone === "function" || typeof ctx.json === "function")) {
@@ -37,30 +46,53 @@ async function parseFunctionInvokeError(error: unknown): Promise<NfceGatewayErro
           : await ctx.json!()
       ) as Partial<ExtractNfceErrorResponse> | null;
       if (payload?.code && payload.error) {
-        return new NfceGatewayError(payload.code, payload.error);
+        const reqId = payload.requestId ?? fallbackRequestId;
+        if ((ctx.status ?? 0) >= 500 || payload.code === "AI_EXTRACTION_FAILED") {
+          telemetry.captureException(new Error(payload.error), {
+            area: "nfce_gateway",
+            requestId: reqId,
+            errorCode: payload.code,
+            extra: { httpStatus: ctx.status ?? null },
+          });
+        }
+        return new NfceGatewayError(payload.code, payload.error, reqId);
       }
-    } catch {
-      // Ignore JSON parsing failure and fall back to message classification
+    } catch (parseErr) {
+      telemetry.captureException(parseErr, {
+        area: "nfce_gateway",
+        severity: "warn",
+        requestId: fallbackRequestId,
+        extra: { op: "parseFunctionInvokeError", httpStatus: ctx.status ?? null },
+      });
     }
   }
 
   const msg = errObj?.message || "Falha na comunicação com o servidor.";
   if (/network|fetch|timeout|failed/i.test(msg)) {
-    return new NfceGatewayError("NETWORK_ERROR", msg);
+    return new NfceGatewayError("NETWORK_ERROR", msg, fallbackRequestId);
   }
-  return new NfceGatewayError("SEFAZ_UNAVAILABLE", msg);
+  telemetry.captureException(new Error(msg), {
+    area: "nfce_gateway",
+    requestId: fallbackRequestId,
+    errorCode: "SEFAZ_UNAVAILABLE",
+  });
+  return new NfceGatewayError("SEFAZ_UNAVAILABLE", msg, fallbackRequestId);
 }
 
 export class SupabaseNfceGateway implements INfceExtractorGateway {
-  async checkCache(qrPayload: string): Promise<ExtractNfceResponse | null> {
+  async checkCache(
+    qrPayload: string,
+    requestId?: string
+  ): Promise<ExtractNfceResponse | null> {
     const { data, error } = await supabase.functions.invoke<
       ExtractNfceResponse | ExtractNfceCacheMissResponse | ExtractNfceErrorResponse
     >("extract-nfce", {
       body: { qrPayload, cacheOnly: true },
+      headers: requestId ? { "x-request-id": requestId } : undefined,
     });
 
     if (error) {
-      throw await parseFunctionInvokeError(error);
+      throw await parseFunctionInvokeError(error, requestId);
     }
 
     if (!data) {
@@ -68,7 +100,11 @@ export class SupabaseNfceGateway implements INfceExtractorGateway {
     }
 
     if ("code" in data) {
-      throw new NfceGatewayError(data.code, data.error);
+      throw new NfceGatewayError(
+        data.code,
+        data.error,
+        data.requestId ?? requestId
+      );
     }
 
     if ("cacheHit" in data && data.cacheHit === false) {
@@ -81,7 +117,8 @@ export class SupabaseNfceGateway implements INfceExtractorGateway {
   async extract(
     qrPayload: string,
     forceRefresh = false,
-    clientHtml?: string
+    clientHtml?: string,
+    requestId?: string
   ): Promise<ExtractNfceResponse> {
     const { data, error } = await supabase.functions.invoke<
       ExtractNfceResponse | ExtractNfceErrorResponse
@@ -91,21 +128,27 @@ export class SupabaseNfceGateway implements INfceExtractorGateway {
         forceRefresh,
         ...(clientHtml ? { clientHtml } : {}),
       },
+      headers: requestId ? { "x-request-id": requestId } : undefined,
     });
 
     if (error) {
-      throw await parseFunctionInvokeError(error);
+      throw await parseFunctionInvokeError(error, requestId);
     }
 
     if (!data) {
       throw new NfceGatewayError(
         "AI_EXTRACTION_FAILED",
-        "Resposta vazia da Edge Function extract-nfce."
+        "Resposta vazia da Edge Function extract-nfce.",
+        requestId
       );
     }
 
     if ("code" in data) {
-      throw new NfceGatewayError(data.code, data.error);
+      throw new NfceGatewayError(
+        data.code,
+        data.error,
+        data.requestId ?? requestId
+      );
     }
 
     return data;

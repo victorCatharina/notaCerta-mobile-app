@@ -1,8 +1,19 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { AppState, AppStateStatus } from "react-native";
 import {
   CategoryName,
+  createRequestId,
   ExtractNfceMeta,
   extractNfceFromQr,
+  maskAccessKey,
   normalizeProductName,
   PendingExtraction,
   Receipt,
@@ -13,6 +24,7 @@ import {
   UnitType,
 } from "@notacerta/shared";
 import { ReceiptSnapshot } from "../domain/ports/IReceiptRepository";
+import { PendingCloudSyncItem } from "../domain/ports/ISyncQueueRepository";
 import { createRepositories } from "../infrastructure/sqlite/sqliteRepositories";
 import {
   DemoOfflineNfceGateway,
@@ -20,6 +32,7 @@ import {
   SupabaseNfceGateway,
 } from "../infrastructure/supabase/supabaseNfceGateway";
 import { SupabaseSyncAdapter } from "../infrastructure/supabase/supabaseSyncAdapter";
+import { telemetry } from "../infrastructure/telemetry/telemetryService";
 import { useAuth } from "./AuthContext";
 import { useSefazWebView } from "./SefazWebViewContext";
 
@@ -28,10 +41,20 @@ export type ExtractPayloadOutcome =
   | { kind: "draft"; draft: ReceiptDraft; meta: ExtractNfceMeta }
   | { kind: "queued"; pending: PendingExtraction };
 
+interface PendingReceiptSyncPayload {
+  store: Store;
+  receipt: Receipt;
+  items: ReceiptItem[];
+}
+
 interface DataContextValue extends ReceiptSnapshot {
   shoppingList: ShoppingListItem[];
   pendingQueue: PendingExtraction[];
+  pendingSyncCount: number;
   isLoading: boolean;
+  initError: string | null;
+  retryInit: () => Promise<void>;
+  retryPendingCloudSync: () => Promise<void>;
   extractToDraft: (
     qrPayload: string,
     source?: "qrcode" | "manual",
@@ -57,6 +80,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const demoGateway = useMemo(() => new DemoOfflineNfceGateway(), []);
 
   const [isLoading, setIsLoading] = useState(true);
+  const [initError, setInitError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<ReceiptSnapshot>({
     stores: [],
     receipts: [],
@@ -66,36 +90,121 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   });
   const [shoppingList, setShoppingList] = useState<ShoppingListItem[]>([]);
   const [pendingQueue, setPendingQueue] = useState<PendingExtraction[]>([]);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const syncingRef = useRef(false);
 
   const refresh = useCallback(async () => {
-    const [recSnap, sl, queue] = await Promise.all([
+    const [recSnap, sl, queue, syncQueue] = await Promise.all([
       repos.receiptRepo.getSnapshot(),
       repos.shoppingListRepo.getAll(),
       repos.offlineQueueRepo.getAll(),
+      repos.syncQueueRepo.getAll(),
     ]);
     setSnapshot(recSnap);
     setShoppingList(sl);
     setPendingQueue(queue);
+    setPendingSyncCount(syncQueue.length);
   }, [repos]);
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        await repos.receiptRepo.init();
-        await repos.shoppingListRepo.init();
-        await repos.offlineQueueRepo.init();
-        if (active) await refresh();
-      } catch (err) {
-        console.error("Failed to initialize local repositories:", err);
-      } finally {
-        if (active) setIsLoading(false);
-      }
-    })();
-    return () => {
-      active = false;
-    };
+  const initializeRepositories = useCallback(async () => {
+    setIsLoading(true);
+    setInitError(null);
+    try {
+      await repos.receiptRepo.init();
+      await repos.shoppingListRepo.init();
+      await repos.offlineQueueRepo.init();
+      await repos.syncQueueRepo.init();
+      await refresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Não foi possível abrir o banco local.";
+      telemetry.captureException(err, {
+        area: "sqlite_init",
+        severity: "fatal",
+        eventName: "sqlite_init_failed",
+      });
+      setInitError(msg);
+    } finally {
+      setIsLoading(false);
+    }
   }, [repos, refresh]);
+
+  useEffect(() => {
+    void initializeRepositories();
+  }, [initializeRepositories]);
+
+  const retryPendingCloudSync = useCallback(async () => {
+    if (!identity || syncingRef.current) return;
+    syncingRef.current = true;
+    try {
+      const items = await repos.syncQueueRepo.getAll();
+      for (const entry of items) {
+        try {
+          if (entry.entityType === "receipt") {
+            const payload = JSON.parse(
+              entry.payloadJson
+            ) as PendingReceiptSyncPayload;
+            await cloudSync.syncReceipt(
+              identity.userId,
+              payload.store,
+              payload.receipt,
+              payload.items
+            );
+          } else {
+            const payload = JSON.parse(entry.payloadJson) as ShoppingListItem;
+            await cloudSync.syncShoppingItem(identity.userId, payload);
+          }
+          await repos.syncQueueRepo.remove(entry.id);
+          telemetry.trackEvent({
+            eventName: "cloud_sync_recovered",
+            severity: "info",
+            area: "cloud_sync",
+            metadata: {
+              entityType: entry.entityType,
+              entityId: entry.entityId,
+              retryCount: entry.retryCount + 1,
+            },
+          });
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : "Erro ao sincronizar.";
+          await repos.syncQueueRepo.markFailed(entry.id, message);
+          telemetry.captureException(err, {
+            area: "cloud_sync",
+            severity: "warn",
+            eventName: "cloud_sync_failed",
+            extra: {
+              entityType: entry.entityType,
+              entityId: entry.entityId,
+              retryCount: entry.retryCount + 1,
+            },
+          });
+        }
+      }
+      await refresh();
+    } finally {
+      syncingRef.current = false;
+    }
+  }, [cloudSync, identity, refresh, repos]);
+
+  useEffect(() => {
+    if (identity && pendingSyncCount > 0) {
+      void retryPendingCloudSync();
+    }
+  }, [identity, pendingSyncCount, retryPendingCloudSync]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (nextState: AppStateStatus) => {
+      if (nextState === "active" && identity) {
+        void retryPendingCloudSync();
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [identity, retryPendingCloudSync]);
 
   const extractToDraft = useCallback(
     async (
@@ -103,12 +212,32 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       source: "qrcode" | "manual" = "qrcode",
       forceRefresh = false
     ): Promise<ExtractPayloadOutcome> => {
+      const requestId = createRequestId();
+      const startedAt = Date.now();
       const extractedKey = extractNfceFromQr(qrPayload);
+      const maskedKey = maskAccessKey(extractedKey?.accessKey);
+      const uf = extractedKey?.parsedKey.uf ?? null;
+
+      telemetry.addBreadcrumb("nfce_extraction", "started", {
+        requestId,
+        source,
+        forceRefresh,
+        uf,
+        maskedKey,
+      });
+
       if (extractedKey) {
         const existing = await repos.receiptRepo.findReceiptByAccessKey(
           extractedKey.accessKey
         );
         if (existing) {
+          telemetry.trackEvent({
+            eventName: "nfce_extraction_completed",
+            severity: "info",
+            area: "nfce_extraction",
+            requestId,
+            metadata: { outcome: "duplicate", uf, source, durationMs: Date.now() - startedAt },
+          });
           return { kind: "duplicate", receiptId: existing.id };
         }
       }
@@ -118,7 +247,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         let response;
         if (identity) {
           if (!forceRefresh && extractedKey?.accessKey && remoteGateway.checkCache) {
-            const cached = await remoteGateway.checkCache(qrPayload);
+            const cached = await remoteGateway.checkCache(qrPayload, requestId);
             if (cached) {
               if (cached.draft.accessKey) {
                 const existingAfter = await repos.receiptRepo.findReceiptByAccessKey(
@@ -128,26 +257,54 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
                   return { kind: "duplicate", receiptId: existingAfter.id };
                 }
               }
+              telemetry.trackEvent({
+                eventName: "nfce_extraction_completed",
+                severity: "info",
+                area: "nfce_extraction",
+                requestId: cached.meta.requestId ?? requestId,
+                metadata: {
+                  outcome: "draft",
+                  cacheHit: true,
+                  extractionMode: cached.meta.extractionMode,
+                  uf,
+                  source,
+                  durationMs: Date.now() - startedAt,
+                },
+              });
               return {
                 kind: "draft",
                 draft: { ...cached.draft, source },
-                meta: cached.meta,
+                meta: { ...cached.meta, requestId: cached.meta.requestId ?? requestId },
               };
             }
           }
 
           if (sefazWebView.isSupported && extractedKey?.qrUrl) {
-            const clientHtml = await sefazWebView.fetchHtml(extractedKey.qrUrl);
+            const clientHtml = await sefazWebView.fetchHtml(
+              extractedKey.qrUrl,
+              requestId
+            );
             response = await remoteGateway.extract(
               qrPayload,
               forceRefresh,
-              clientHtml
+              clientHtml,
+              requestId
             );
           } else {
-            response = await remoteGateway.extract(qrPayload, forceRefresh);
+            response = await remoteGateway.extract(
+              qrPayload,
+              forceRefresh,
+              undefined,
+              requestId
+            );
           }
         } else {
-          response = await gateway.extract(qrPayload, forceRefresh);
+          response = await gateway.extract(
+            qrPayload,
+            forceRefresh,
+            undefined,
+            requestId
+          );
         }
 
         if (response.draft.accessKey) {
@@ -158,10 +315,28 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
             return { kind: "duplicate", receiptId: existingAfter.id };
           }
         }
+
+        const effectiveRequestId = response.meta.requestId ?? requestId;
+        telemetry.trackEvent({
+          eventName: "nfce_extraction_completed",
+          severity: "info",
+          area: "nfce_extraction",
+          requestId: effectiveRequestId,
+          metadata: {
+            outcome: "draft",
+            cacheHit: response.meta.cacheHit,
+            extractionMode: response.meta.extractionMode,
+            hasTotalMismatch: response.meta.hasTotalMismatch,
+            uf: response.draft.uf,
+            source,
+            itemsCount: response.draft.items.length,
+            durationMs: Date.now() - startedAt,
+          },
+        });
         return {
           kind: "draft",
           draft: { ...response.draft, source },
-          meta: response.meta,
+          meta: { ...response.meta, requestId: effectiveRequestId },
         };
       } catch (err) {
         if (
@@ -178,12 +353,67 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           };
           await repos.offlineQueueRepo.enqueue(entry);
           await refresh();
+          telemetry.trackEvent({
+            eventName: "nfce_extraction_queued",
+            severity: "warn",
+            area: "nfce_extraction",
+            requestId: err.requestId ?? requestId,
+            errorCode: err.code,
+            metadata: { uf, source, durationMs: Date.now() - startedAt },
+          });
           return { kind: "queued", pending: entry };
+        }
+        const errorCode =
+          err instanceof NfceGatewayError ? err.code : "UNKNOWN_ERROR";
+        const effectiveRequestId =
+          err instanceof NfceGatewayError ? err.requestId ?? requestId : requestId;
+        if (errorCode !== "CLIENT_CANCELLED") {
+          telemetry.trackEvent({
+            eventName: "nfce_extraction_failed",
+            severity:
+              errorCode === "SEFAZ_CAPTCHA_REQUIRED" ||
+              errorCode === "SEFAZ_BLOCKED" ||
+              errorCode === "INVALID_QR_PAYLOAD"
+                ? "warn"
+                : "error",
+            area: "nfce_extraction",
+            requestId: effectiveRequestId,
+            errorCode,
+            message: err instanceof Error ? err.message : String(err),
+            metadata: { uf, source, durationMs: Date.now() - startedAt },
+          });
         }
         throw err;
       }
     },
     [demoGateway, identity, refresh, remoteGateway, repos, sefazWebView]
+  );
+
+  const enqueueSyncFailure = useCallback(
+    async (
+      entityType: PendingCloudSyncItem["entityType"],
+      entityId: string,
+      payload: unknown,
+      err: unknown
+    ) => {
+      const errorMessage =
+        err instanceof Error ? err.message : "Erro ao sincronizar.";
+      telemetry.captureException(err, {
+        area: "cloud_sync",
+        eventName: "cloud_sync_failed",
+        extra: { entityType, entityId },
+      });
+      await repos.syncQueueRepo.upsert({
+        id: `sync-${entityType}-${entityId}`,
+        entityType,
+        entityId,
+        payloadJson: JSON.stringify(payload),
+        retryCount: 1,
+        lastError: errorMessage,
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [repos]
   );
 
   const confirmAndSaveDraft = useCallback(
@@ -231,12 +461,21 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
       await repos.receiptRepo.saveReceiptWithItems(store, receipt, receiptItems);
       if (identity) {
-        await cloudSync.syncReceipt(identity.userId, store, receipt, receiptItems).catch(() => {});
+        try {
+          await cloudSync.syncReceipt(identity.userId, store, receipt, receiptItems);
+        } catch (err) {
+          await enqueueSyncFailure(
+            "receipt",
+            receipt.id,
+            { store, receipt, items: receiptItems } satisfies PendingReceiptSyncPayload,
+            err
+          );
+        }
       }
       await refresh();
       return receiptId;
     },
-    [cloudSync, identity, refresh, repos, snapshot.stores]
+    [cloudSync, enqueueSyncFailure, identity, refresh, repos, snapshot.stores]
   );
 
   const retryPendingItem = useCallback(
@@ -299,11 +538,15 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       };
       await repos.shoppingListRepo.add(item);
       if (identity) {
-        await cloudSync.syncShoppingItem(identity.userId, item).catch(() => {});
+        try {
+          await cloudSync.syncShoppingItem(identity.userId, item);
+        } catch (err) {
+          await enqueueSyncFailure("shopping_item", item.id, item, err);
+        }
       }
       await refresh();
     },
-    [cloudSync, identity, refresh, repos, snapshot.canonicalProducts]
+    [cloudSync, enqueueSyncFailure, identity, refresh, repos, snapshot.canonicalProducts]
   );
 
   const removeShoppingItem = useCallback(
@@ -320,7 +563,11 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         ...snapshot,
         shoppingList,
         pendingQueue,
+        pendingSyncCount,
         isLoading,
+        initError,
+        retryInit: initializeRepositories,
+        retryPendingCloudSync,
         extractToDraft,
         confirmAndSaveDraft,
         retryPendingItem,

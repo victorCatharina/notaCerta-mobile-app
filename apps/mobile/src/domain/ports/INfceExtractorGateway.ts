@@ -1,10 +1,14 @@
 import { ExtractNfceResponse } from "@notacerta/shared";
 
 export interface INfceExtractorGateway {
-  checkCache?(qrPayload: string): Promise<ExtractNfceResponse | null>;
+  checkCache?(
+    qrPayload: string,
+    requestId?: string
+  ): Promise<ExtractNfceResponse | null>;
   extract(
     qrPayload: string,
     forceRefresh?: boolean,
-    clientHtml?: string
+    clientHtml?: string,
+    requestId?: string
   ): Promise<ExtractNfceResponse>;
 }
