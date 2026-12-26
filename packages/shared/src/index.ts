@@ -7,3 +7,4 @@ export * from "./services/categorizer";
 export * from "./services/analytics";
 export * from "./services/sheetsExporter";
 export * from "./services/seedData";
+export * from "./services/telemetry";

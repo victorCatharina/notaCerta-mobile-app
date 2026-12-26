@@ -9,12 +9,16 @@ import {
   compareProductPrices,
   COMPRAS_MERCADO_HEADERS,
   computeMod11CheckDigit,
+  createRequestId,
   extractNfceFromQr,
   formatItemsToComprasMercadoRows,
+  maskAccessKey,
   normalizeUnit,
   optimizeShoppingList,
   parseAccessKey,
   parsePtBrDateTimeToIso,
+  sanitizeSefazUrl,
+  scrubSensitiveText,
   SEED_CANONICAL_PRODUCTS,
   SEED_ITEMS,
   SEED_RECEIPTS,
@@ -99,4 +103,39 @@ test("categorizeItem covers new categories and sheetsExporter preserves 10 colum
   assert.equal(rows.length, 43);
   assert.deepEqual(rows[0], [...COMPRAS_MERCADO_HEADERS]);
   assert.ok(toComprasMercadoCsv(SEED_RECEIPTS, SEED_ITEMS, SEED_STORES).includes("Data da compra"));
+});
+
+test("telemetry helpers mask fiscal keys, strip SEFAZ query params, scrub secrets, and create request IDs", () => {
+  const key = "35261101707818000616656020000377201602079847";
+  assert.equal(maskAccessKey(key), "35***9847");
+  assert.equal(maskAccessKey("12345678"), "12***78");
+  assert.equal(maskAccessKey("123"), "unknown");
+  assert.equal(maskAccessKey(null), "unknown");
+
+  assert.equal(
+    sanitizeSefazUrl(
+      `https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaQRCode.aspx?p=${key}|2|1|1|HASH`
+    ),
+    "https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaQRCode.aspx"
+  );
+  assert.equal(sanitizeSefazUrl("not-a-url"), "invalid-url");
+
+  const dirty = `Err for user@example.com key=${key} Bearer abc.def-123 jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig url=https://a.gov.br/q?p=SECRET|2&chNFe=12345`;
+  const clean = scrubSensitiveText(dirty);
+  assert.ok(!clean.includes("user@example.com"));
+  assert.ok(!clean.includes(key));
+  assert.ok(!clean.includes("abc.def-123"));
+  assert.ok(!clean.includes("eyJhbGciOiJIUzI1NiJ9"));
+  assert.ok(!clean.includes("SECRET|2"));
+  assert.ok(clean.includes("[EMAIL_REDACTED]"));
+  assert.ok(clean.includes("35***9847"));
+  assert.ok(clean.includes("Bearer [REDACTED]"));
+  assert.ok(clean.includes("[JWT_REDACTED]"));
+  assert.ok(clean.includes("?p=[REDACTED]"));
+  assert.ok(clean.includes("&chNFe=[REDACTED]"));
+
+  const id1 = createRequestId();
+  const id2 = createRequestId();
+  assert.match(id1, /^nc_[a-z0-9]+_[a-z0-9]+$/);
+  assert.notEqual(id1, id2);
 });

@@ -27,6 +27,7 @@ export interface ExtractNfceMeta {
   catalogCacheHits: number;
   estimatedTokens: number;
   hasTotalMismatch: boolean;
+  requestId?: string;
 }
 
 export interface ExtractNfceResponse {
@@ -37,4 +38,5 @@ export interface ExtractNfceResponse {
 export interface ExtractNfceErrorResponse {
   code: ExtractNfceErrorCode;
   error: string;
+  requestId?: string;
 }
