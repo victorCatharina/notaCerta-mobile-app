@@ -233,6 +233,7 @@ export interface ExtractNfceResponse {
     catalogCacheHits: number;
     estimatedTokens: number;
     hasTotalMismatch: boolean;
+    requestId?: string;
   };
 }
 
@@ -240,10 +241,12 @@ export interface AiBatchResult {
   items: CatalogEntry[];
   inputTokens: number;
   outputTokens: number;
+  model?: string;
 }
 
 export interface AiFallbackResult {
   receipt: ReceiptDraftDTO;
   inputTokens: number;
   outputTokens: number;
+  model?: string;
 }

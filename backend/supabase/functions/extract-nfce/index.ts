@@ -9,18 +9,21 @@ import {
 import { SupabaseCacheRepository } from "./adapters/supabaseCacheRepository.ts";
 import { ExtractNfceUseCase } from "./application/extractNfceUseCase.ts";
 import { NfceDomainError } from "./domain/types.ts";
+import { JsonLogger } from "./infrastructure/logger.ts";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type",
+    "authorization, x-client-info, apikey, content-type, x-request-id",
+  "Access-Control-Expose-Headers": "x-request-id",
 };
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(body: unknown, status = 200, requestId?: string): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       ...CORS_HEADERS,
+      ...(requestId ? { "x-request-id": requestId } : {}),
       "Content-Type": "application/json",
       Connection: "keep-alive",
     },
@@ -32,8 +35,17 @@ Deno.serve(async (req: Request) => {
     return new Response("ok", { headers: CORS_HEADERS });
   }
 
+  const requestId =
+    req.headers.get("x-request-id")?.trim() || crypto.randomUUID();
+  const logger = new JsonLogger(requestId);
+  const startedAt = Date.now();
+
   if (req.method !== "POST") {
-    return jsonResponse({ error: "Method not allowed" }, 405);
+    return jsonResponse(
+      { error: "Method not allowed", requestId },
+      405,
+      requestId
+    );
   }
 
   try {
@@ -46,9 +58,11 @@ Deno.serve(async (req: Request) => {
     const geminiApiKey = Deno.env.get("GEMINI_API_KEY") ?? "";
 
     if (!supabaseUrl || !serviceRoleKey) {
+      logger.error("missing_supabase_env");
       return jsonResponse(
-        { error: "Supabase environment not configured." },
-        500
+        { error: "Supabase environment not configured.", requestId },
+        500,
+        requestId
       );
     }
 
@@ -58,7 +72,12 @@ Deno.serve(async (req: Request) => {
       const authClient = createClient(supabaseUrl, publishableKey, {
         global: { headers: { Authorization: authHeader } },
       });
-      const { data } = await authClient.auth.getUser();
+      const { data, error: authError } = await authClient.auth.getUser();
+      if (authError) {
+        logger.warn("auth_get_user_failed", {
+          error: authError.message,
+        });
+      }
       userId = data.user?.id ?? null;
     }
 
@@ -77,29 +96,47 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    const hasClientHtml =
+      typeof body.clientHtml === "string" && body.clientHtml.trim().length > 0;
+
+    logger.info("request_started", {
+      cacheOnly: Boolean(body.cacheOnly),
+      forceRefresh: Boolean(body.forceRefresh),
+      hasClientHtml,
+      authenticated: Boolean(userId),
+    });
+
     const parserRegistry = new SefazParserRegistry().register(
       new SefazSpHtmlParser()
     );
-    const sefazFetcher = new SefazHttpFetcher(3);
-    const aiEnricher = new GeminiEnricher(geminiApiKey);
-    const cacheRepo = new SupabaseCacheRepository(supabaseUrl, serviceRoleKey);
+    const sefazFetcher = new SefazHttpFetcher(3, logger);
+    const aiEnricher = new GeminiEnricher(geminiApiKey, logger);
+    const cacheRepo = new SupabaseCacheRepository(
+      supabaseUrl,
+      serviceRoleKey,
+      logger
+    );
 
     const useCase = new ExtractNfceUseCase(
       sefazFetcher,
       parserRegistry,
       aiEnricher,
-      cacheRepo
+      cacheRepo,
+      logger
     );
 
     if (body.cacheOnly && !body.forceRefresh) {
-      const cached = await useCase.checkCache(body.qrPayload);
-      return jsonResponse(cached ?? { cacheHit: false }, 200);
+      const cached = await useCase.checkCache(body.qrPayload, requestId);
+      logger.info("request_completed", {
+        statusCode: 200,
+        durationMs: Date.now() - startedAt,
+        cacheOnly: true,
+        cacheHit: Boolean(cached),
+      });
+      return jsonResponse(cached ?? { cacheHit: false }, 200, requestId);
     }
 
-    const clientHtml =
-      typeof body.clientHtml === "string" && body.clientHtml.trim().length > 0
-        ? body.clientHtml
-        : undefined;
+    const clientHtml = hasClientHtml ? body.clientHtml : undefined;
 
     if (clientHtml && !userId) {
       throw new NfceDomainError(
@@ -114,20 +151,47 @@ Deno.serve(async (req: Request) => {
       forceRefresh: Boolean(body.forceRefresh),
       userId,
       clientHtml,
+      requestId,
     });
 
-    return jsonResponse(result, 200);
+    logger.info("request_completed", {
+      statusCode: 200,
+      durationMs: Date.now() - startedAt,
+      cacheHit: result.meta.cacheHit,
+      extractionMode: result.meta.extractionMode,
+      hasTotalMismatch: result.meta.hasTotalMismatch,
+      itemsCount: result.draft.items.length,
+    });
+
+    return jsonResponse(result, 200, requestId);
   } catch (err) {
     if (err instanceof NfceDomainError) {
+      logger.warn("request_failed", {
+        statusCode: err.statusCode,
+        durationMs: Date.now() - startedAt,
+        errorCode: err.code,
+        message: err.message,
+      });
       return jsonResponse(
-        { code: err.code, error: err.message },
-        err.statusCode
+        { code: err.code, error: err.message, requestId },
+        err.statusCode,
+        requestId
       );
     }
     const message = err instanceof Error ? err.message : "Erro interno";
+    const stack =
+      err instanceof Error && err.stack ? err.stack.slice(0, 1200) : undefined;
+    logger.error("request_failed", {
+      statusCode: 500,
+      durationMs: Date.now() - startedAt,
+      errorCode: "AI_EXTRACTION_FAILED",
+      message,
+      stack,
+    });
     return jsonResponse(
-      { code: "AI_EXTRACTION_FAILED", error: message },
-      500
+      { code: "AI_EXTRACTION_FAILED", error: message, requestId },
+      500,
+      requestId
     );
   }
 });

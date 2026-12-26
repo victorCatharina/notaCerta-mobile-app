@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
-import { IAiEnricher } from "../domain/ports.ts";
+import { IAiEnricher, ILogger } from "../domain/ports.ts";
+import { NOOP_LOGGER } from "../infrastructure/logger.ts";
 import {
   AiBatchResult,
   AiFallbackResult,
@@ -90,7 +91,10 @@ export class GeminiEnricher implements IAiEnricher {
   private readonly ai: GoogleGenAI;
   private readonly model = "gemini-3.5-flash-lite";
 
-  constructor(apiKey: string) {
+  constructor(
+    apiKey: string,
+    private readonly logger: ILogger = NOOP_LOGGER
+  ) {
     this.ai = new GoogleGenAI({ apiKey });
   }
 
@@ -99,7 +103,7 @@ export class GeminiEnricher implements IAiEnricher {
     uniqueItems: Array<{ normalizedRawName: string; rawName: string }>
   ): Promise<AiBatchResult> {
     if (uniqueItems.length === 0) {
-      return { items: [], inputTokens: 0, outputTokens: 0 };
+      return { items: [], inputTokens: 0, outputTokens: 0, model: this.model };
     }
 
     const compactList = uniqueItems.map((it, idx) => ({
@@ -137,7 +141,7 @@ export class GeminiEnricher implements IAiEnricher {
       );
     }
 
-    const parsed = JSON.parse(text) as {
+    let parsed: {
       items?: Array<{
         i: number;
         cleanName: string;
@@ -146,6 +150,20 @@ export class GeminiEnricher implements IAiEnricher {
         category: string;
       }>;
     };
+    try {
+      parsed = JSON.parse(text);
+    } catch (parseErr) {
+      this.logger.error("gemini_json_parse_failed", {
+        stage: "batch_enrich",
+        model: this.model,
+        error: parseErr instanceof Error ? parseErr.message : String(parseErr),
+      });
+      throw new NfceDomainError(
+        "AI_EXTRACTION_FAILED",
+        502,
+        "A resposta JSON do modelo Gemini está inválida."
+      );
+    }
 
     const byIndex = new Map<number, CatalogEntry>();
     for (const row of parsed.items ?? []) {
@@ -163,17 +181,27 @@ export class GeminiEnricher implements IAiEnricher {
       });
     }
 
+    let missingCount = 0;
     const items = uniqueItems.map((src, idx) => {
-      return (
-        byIndex.get(idx) ?? {
-          normalizedRawName: src.normalizedRawName,
-          cleanName: src.rawName,
-          canonicalKey: src.normalizedRawName.replace(/\s+/g, "-"),
-          canonicalDisplayName: src.rawName,
-          category: "Outros",
-        }
-      );
+      const hit = byIndex.get(idx);
+      if (hit) return hit;
+      missingCount++;
+      return {
+        normalizedRawName: src.normalizedRawName,
+        cleanName: src.rawName,
+        canonicalKey: src.normalizedRawName.replace(/\s+/g, "-"),
+        canonicalDisplayName: src.rawName,
+        category: "Outros" as const,
+      };
     });
+
+    if (missingCount > 0) {
+      this.logger.warn("gemini_batch_partial_miss", {
+        model: this.model,
+        missingCount,
+        totalItems: uniqueItems.length,
+      });
+    }
 
     const usage = (interaction as unknown as {
       usage?: { total_input_tokens?: number; total_output_tokens?: number };
@@ -183,6 +211,7 @@ export class GeminiEnricher implements IAiEnricher {
       items,
       inputTokens: usage?.total_input_tokens ?? 0,
       outputTokens: usage?.total_output_tokens ?? 0,
+      model: this.model,
     };
   }
 
@@ -217,7 +246,7 @@ export class GeminiEnricher implements IAiEnricher {
       );
     }
 
-    const data = JSON.parse(text) as {
+    let data: {
       estabelecimento: string;
       cnpj: string;
       dataEmissao: string;
@@ -236,6 +265,20 @@ export class GeminiEnricher implements IAiEnricher {
         valorTotal: number;
       }>;
     };
+    try {
+      data = JSON.parse(text);
+    } catch (parseErr) {
+      this.logger.error("gemini_json_parse_failed", {
+        stage: "fallback_extract",
+        model: this.model,
+        error: parseErr instanceof Error ? parseErr.message : String(parseErr),
+      });
+      throw new NfceDomainError(
+        "AI_EXTRACTION_FAILED",
+        502,
+        "A resposta JSON de fallback do modelo Gemini está inválida."
+      );
+    }
 
     if (!data.itens || data.itens.length === 0) {
       throw new NfceDomainError(
@@ -295,6 +338,7 @@ export class GeminiEnricher implements IAiEnricher {
       },
       inputTokens: usage?.total_input_tokens ?? 0,
       outputTokens: usage?.total_output_tokens ?? 0,
+      model: this.model,
     };
   }
 }

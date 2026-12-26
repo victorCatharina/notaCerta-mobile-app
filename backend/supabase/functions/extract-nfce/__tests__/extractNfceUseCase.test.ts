@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SefazParserRegistry, SefazSpHtmlParser } from "../adapters/sefazSpHtmlParser.ts";
 import { ExtractNfceUseCase } from "../application/extractNfceUseCase.ts";
-import { IAiEnricher, ICacheRepository, ISefazFetcher } from "../domain/ports.ts";
+import { IAiEnricher, ICacheRepository, ISefazFetcher, UsageLogInput } from "../domain/ports.ts";
 import { CatalogEntry, ExtractionMode, NfceDomainError, ReceiptDraftDTO } from "../domain/types.ts";
 
 const SAMPLE_KEY = "35261101707818000616656020000377201602079847";
@@ -36,15 +36,18 @@ const SAMPLE_SEFAZ_HTML = `
 </body></html>
 `;
 
-function createMockCacheRepo(): ICacheRepository & {
+function createMockCacheRepo(options?: { failUsageLog?: boolean }): ICacheRepository & {
   receipts: Map<string, { draft: ReceiptDraftDTO; extractionMode: ExtractionMode }>;
   catalog: Map<string, CatalogEntry>;
+  usageLogs: UsageLogInput[];
 } {
   const receipts = new Map<string, { draft: ReceiptDraftDTO; extractionMode: ExtractionMode }>();
   const catalog = new Map<string, CatalogEntry>();
+  const usageLogs: UsageLogInput[] = [];
   return {
     receipts,
     catalog,
+    usageLogs,
     async getReceiptByAccessKey(key) {
       return receipts.get(key) ?? null;
     },
@@ -62,7 +65,12 @@ function createMockCacheRepo(): ICacheRepository & {
     async upsertCatalogEntries(entries) {
       for (const e of entries) catalog.set(e.normalizedRawName, e);
     },
-    async logAiUsage() {},
+    async logAiUsage(input) {
+      if (options?.failUsageLog) {
+        throw new Error("Simulated telemetry DB failure");
+      }
+      usageLogs.push(input);
+    },
   };
 }
 
@@ -453,4 +461,152 @@ test("clientHtml exceeding MAX_CLIENT_HTML_LENGTH throws INVALID_QR_PAYLOAD befo
     (err: unknown) =>
       err instanceof NfceDomainError && err.code === "INVALID_QR_PAYLOAD"
   );
+});
+
+test("Telemetry: logs Tier 0 cache hit with requestId, status success, and cacheHit true", async () => {
+  const cache = createMockCacheRepo();
+  cache.receipts.set(SAMPLE_KEY, {
+    extractionMode: "deterministic_cached",
+    draft: {
+      accessKey: SAMPLE_KEY,
+      uf: "35",
+      storeName: "VICHESSE",
+      cnpj: "01.707.818/0006-16",
+      purchasedAt: "2026-11-14T21:34:00-03:00",
+      subtotalAmount: 9.0,
+      discountAmount: 0,
+      paidTotalAmount: 9.0,
+      items: [],
+    },
+  });
+
+  const uc = new ExtractNfceUseCase(
+    { async fetchHtml() { return ""; } },
+    new SefazParserRegistry().register(new SefazSpHtmlParser()),
+    {
+      async enrichItemNamesBatch() { return { items: [], inputTokens: 0, outputTokens: 0 }; },
+      async extractFromCleanTextFallback() { throw new Error("Should not run"); },
+    },
+    cache
+  );
+
+  const res = await uc.execute({
+    qrPayload: SAMPLE_QR,
+    userId: "u1",
+    requestId: "req-cache-1",
+  });
+
+  assert.equal(res.meta.requestId, "req-cache-1");
+  assert.equal(cache.usageLogs.length, 1);
+  assert.equal(cache.usageLogs[0]?.requestId, "req-cache-1");
+  assert.equal(cache.usageLogs[0]?.cacheHit, true);
+  assert.equal(cache.usageLogs[0]?.status, "success");
+  assert.equal(cache.usageLogs[0]?.uf, "35");
+  assert.equal(typeof cache.usageLogs[0]?.stageTimings?.cacheLookupMs, "number");
+});
+
+test("Telemetry: logs Tier 3 extraction with model, stageTimings, and survives logAiUsage failure", async () => {
+  const cache = createMockCacheRepo();
+  const uc = new ExtractNfceUseCase(
+    { async fetchHtml() { return SAMPLE_SEFAZ_HTML; } },
+    new SefazParserRegistry().register(new SefazSpHtmlParser()),
+    {
+      async enrichItemNamesBatch(_store, uniqueItems) {
+        return {
+          items: uniqueItems.map((u) => ({
+            normalizedRawName: u.normalizedRawName,
+            cleanName: u.rawName,
+            canonicalKey: u.normalizedRawName.replace(/\s+/g, "-"),
+            canonicalDisplayName: u.rawName,
+            category: "Mercado (Mercearia)",
+          })),
+          inputTokens: 50,
+          outputTokens: 20,
+          model: "gemini-3.5-flash-lite",
+        };
+      },
+      async extractFromCleanTextFallback() { throw new Error("Should not run"); },
+    },
+    cache
+  );
+
+  const res = await uc.execute({
+    qrPayload: SAMPLE_QR,
+    userId: "u1",
+    requestId: "req-tier3-1",
+  });
+
+  assert.equal(res.meta.requestId, "req-tier3-1");
+  assert.equal(cache.usageLogs.length, 1);
+  assert.equal(cache.usageLogs[0]?.model, "gemini-3.5-flash-lite");
+  assert.equal(cache.usageLogs[0]?.status, "success");
+  assert.equal(cache.usageLogs[0]?.cacheHit, false);
+  assert.equal(typeof cache.usageLogs[0]?.stageTimings?.sefazFetchMs, "number");
+  assert.equal(typeof cache.usageLogs[0]?.stageTimings?.htmlParseMs, "number");
+  assert.equal(typeof cache.usageLogs[0]?.stageTimings?.aiEnrichMs, "number");
+
+  // Resilient even when logAiUsage throws
+  const failingCache = createMockCacheRepo({ failUsageLog: true });
+  const ucResilient = new ExtractNfceUseCase(
+    { async fetchHtml() { return SAMPLE_SEFAZ_HTML; } },
+    new SefazParserRegistry().register(new SefazSpHtmlParser()),
+    {
+      async enrichItemNamesBatch(_store, uniqueItems) {
+        return {
+          items: uniqueItems.map((u) => ({
+            normalizedRawName: u.normalizedRawName,
+            cleanName: u.rawName,
+            canonicalKey: u.normalizedRawName.replace(/\s+/g, "-"),
+            canonicalDisplayName: u.rawName,
+            category: "Outros",
+          })),
+          inputTokens: 10,
+          outputTokens: 5,
+          model: "gemini-3.5-flash-lite",
+        };
+      },
+      async extractFromCleanTextFallback() { throw new Error("Should not run"); },
+    },
+    failingCache
+  );
+
+  const resilientRes = await ucResilient.execute({
+    qrPayload: SAMPLE_QR,
+    userId: "u1",
+    requestId: "req-resilient-1",
+  });
+  assert.equal(resilientRes.draft.items.length, 2);
+});
+
+test("Telemetry: logs error status and errorCode when SEFAZ fails", async () => {
+  const cache = createMockCacheRepo();
+  const uc = new ExtractNfceUseCase(
+    {
+      async fetchHtml() {
+        throw new NfceDomainError("SEFAZ_BLOCKED", 403, "Blocked");
+      },
+    },
+    new SefazParserRegistry().register(new SefazSpHtmlParser()),
+    {
+      async enrichItemNamesBatch() { return { items: [], inputTokens: 0, outputTokens: 0 }; },
+      async extractFromCleanTextFallback() { throw new Error("Should not run"); },
+    },
+    cache
+  );
+
+  await assert.rejects(
+    () =>
+      uc.execute({
+        qrPayload: SAMPLE_QR,
+        userId: "u1",
+        requestId: "req-err-1",
+      }),
+    (err: unknown) => err instanceof NfceDomainError && err.code === "SEFAZ_BLOCKED"
+  );
+
+  assert.equal(cache.usageLogs.length, 1);
+  assert.equal(cache.usageLogs[0]?.requestId, "req-err-1");
+  assert.equal(cache.usageLogs[0]?.status, "error");
+  assert.equal(cache.usageLogs[0]?.errorCode, "SEFAZ_BLOCKED");
+  assert.equal(cache.usageLogs[0]?.uf, "35");
 });

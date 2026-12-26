@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
-import { ICacheRepository, UsageLogInput } from "../domain/ports.ts";
+import { ICacheRepository, ILogger, UsageLogInput } from "../domain/ports.ts";
 import {
   CatalogEntry,
   coerceCategory,
@@ -7,11 +7,16 @@ import {
   ExtractionMode,
   ReceiptDraftDTO,
 } from "../domain/types.ts";
+import { NOOP_LOGGER } from "../infrastructure/logger.ts";
 
 export class SupabaseCacheRepository implements ICacheRepository {
   private readonly client: SupabaseClient;
 
-  constructor(supabaseUrl: string, serviceRoleKey: string) {
+  constructor(
+    supabaseUrl: string,
+    serviceRoleKey: string,
+    private readonly logger: ILogger = NOOP_LOGGER
+  ) {
     this.client = createClient(supabaseUrl, serviceRoleKey, {
       auth: { persistSession: false, autoRefreshToken: false },
       db: { schema: "private" },
@@ -30,7 +35,16 @@ export class SupabaseCacheRepository implements ICacheRepository {
       .eq("access_key", accessKey)
       .maybeSingle();
 
-    if (error || !data) return null;
+    if (error) {
+      this.logger.error("cache_repo_error", {
+        operation: "getReceiptByAccessKey",
+        dbCode: error.code,
+        dbMessage: error.message,
+      });
+      return null;
+    }
+
+    if (!data) return null;
 
     return {
       draft: {
@@ -53,7 +67,7 @@ export class SupabaseCacheRepository implements ICacheRepository {
     extractionMode: ExtractionMode
   ): Promise<void> {
     if (!draft.accessKey || draft.accessKey.length !== 44) return;
-    await this.client.from("nfce_extraction_cache").upsert(
+    const { error } = await this.client.from("nfce_extraction_cache").upsert(
       {
         access_key: draft.accessKey,
         uf: draft.uf,
@@ -68,6 +82,13 @@ export class SupabaseCacheRepository implements ICacheRepository {
       },
       { onConflict: "access_key" }
     );
+    if (error) {
+      this.logger.error("cache_repo_error", {
+        operation: "saveReceiptCache",
+        dbCode: error.code,
+        dbMessage: error.message,
+      });
+    }
   }
 
   async getCatalogEntries(
@@ -83,7 +104,16 @@ export class SupabaseCacheRepository implements ICacheRepository {
       )
       .in("normalized_raw_name", normalizedNames);
 
-    if (error || !data) return result;
+    if (error) {
+      this.logger.error("cache_repo_error", {
+        operation: "getCatalogEntries",
+        dbCode: error.code,
+        dbMessage: error.message,
+      });
+      return result;
+    }
+
+    if (!data) return result;
 
     for (const row of data) {
       result.set(row.normalized_raw_name, {
@@ -99,7 +129,7 @@ export class SupabaseCacheRepository implements ICacheRepository {
 
   async upsertCatalogEntries(entries: CatalogEntry[]): Promise<void> {
     if (entries.length === 0) return;
-    await this.client.from("product_catalog_cache").upsert(
+    const { error } = await this.client.from("product_catalog_cache").upsert(
       entries.map((e) => ({
         normalized_raw_name: e.normalizedRawName,
         clean_name: e.cleanName,
@@ -110,10 +140,17 @@ export class SupabaseCacheRepository implements ICacheRepository {
       })),
       { onConflict: "normalized_raw_name" }
     );
+    if (error) {
+      this.logger.error("cache_repo_error", {
+        operation: "upsertCatalogEntries",
+        dbCode: error.code,
+        dbMessage: error.message,
+      });
+    }
   }
 
   async logAiUsage(input: UsageLogInput): Promise<void> {
-    await this.client.from("ai_usage_logs").insert({
+    const { error } = await this.client.from("ai_usage_logs").insert({
       user_id: input.userId,
       access_key: input.accessKey,
       extraction_mode: input.extractionMode,
@@ -123,6 +160,22 @@ export class SupabaseCacheRepository implements ICacheRepository {
       input_tokens: input.inputTokens,
       output_tokens: input.outputTokens,
       latency_ms: input.latencyMs,
+      request_id: input.requestId ?? null,
+      uf: input.uf ?? null,
+      model: input.model ?? null,
+      cache_hit: input.cacheHit ?? false,
+      client_html_used: input.clientHtmlUsed ?? false,
+      has_total_mismatch: input.hasTotalMismatch ?? false,
+      status: input.status ?? "success",
+      error_code: input.errorCode ?? null,
+      stage_timings: input.stageTimings ?? null,
     });
+    if (error) {
+      this.logger.error("cache_repo_error", {
+        operation: "logAiUsage",
+        dbCode: error.code,
+        dbMessage: error.message,
+      });
+    }
   }
 }

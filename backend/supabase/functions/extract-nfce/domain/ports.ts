@@ -31,6 +31,20 @@ export interface IAiEnricher {
   ): Promise<AiFallbackResult>;
 }
 
+export interface ILogger {
+  info(event: string, data?: Record<string, unknown>): void;
+  warn(event: string, data?: Record<string, unknown>): void;
+  error(event: string, data?: Record<string, unknown>): void;
+}
+
+export interface StageTimings {
+  cacheLookupMs?: number;
+  sefazFetchMs?: number;
+  htmlParseMs?: number;
+  catalogLookupMs?: number;
+  aiEnrichMs?: number;
+}
+
 export interface UsageLogInput {
   userId: string | null;
   accessKey: string;
@@ -41,6 +55,15 @@ export interface UsageLogInput {
   inputTokens: number;
   outputTokens: number;
   latencyMs: number;
+  requestId?: string;
+  uf?: string | null;
+  model?: string | null;
+  cacheHit?: boolean;
+  clientHtmlUsed?: boolean;
+  hasTotalMismatch?: boolean;
+  status?: "success" | "error";
+  errorCode?: string | null;
+  stageTimings?: StageTimings;
 }
 
 export interface ICacheRepository {
