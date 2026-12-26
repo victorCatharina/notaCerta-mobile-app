@@ -1,22 +1,23 @@
 {
-  "name": "app",
-  "version": "1.0.0",
-  "main": "index.ts",
-  "dependencies": {
-    "expo": "~58.1.1",
-    "expo-status-bar": "~58.0.5",
-    "react": "19.3.0",
-    "react-native": "0.88.1"
+  "name": "notacerta-monorepo",
+  "version": "2.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "npm --workspace=@notacerta/shared run typecheck && npm --workspace=@notacerta/mobile run typecheck",
+    "test:shared": "npm --workspace=@notacerta/shared run test",
+    "test:backend": "npx tsx --test backend/supabase/functions/extract-nfce/__tests__/*.test.ts",
+    "test": "npm run test:shared && npm run test:backend",
+    "start": "npm --workspace=@notacerta/mobile run start",
+    "mobile:start": "npm --workspace=@notacerta/mobile run start"
   },
   "devDependencies": {
-    "@types/react": "~19.3.0",
+    "@types/node": "^26.6.11",
+    "cheerio": "^1.2.0",
+    "tsx": "^4.23.15",
     "typescript": "~6.0.3"
-  },
-  "scripts": {
-    "start": "expo start",
-    "android": "expo start --android",
-    "ios": "expo start --ios",
-    "web": "expo start --web"
-  },
-  "private": true
+  }
 }

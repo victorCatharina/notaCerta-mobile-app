@@ -1,0 +1,590 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { AppState, AppStateStatus } from "react-native";
+import {
+  CategoryName,
+  createRequestId,
+  ExtractNfceMeta,
+  extractNfceFromQr,
+  maskAccessKey,
+  normalizeProductName,
+  PendingExtraction,
+  Receipt,
+  ReceiptDraft,
+  ReceiptItem,
+  ShoppingListItem,
+  Store,
+  UnitType,
+} from "@notacerta/shared";
+import { ReceiptSnapshot } from "../domain/ports/IReceiptRepository";
+import { PendingCloudSyncItem } from "../domain/ports/ISyncQueueRepository";
+import { createRepositories } from "../infrastructure/sqlite/sqliteRepositories";
+import {
+  DemoOfflineNfceGateway,
+  NfceGatewayError,
+  SupabaseNfceGateway,
+} from "../infrastructure/supabase/supabaseNfceGateway";
+import { SupabaseSyncAdapter } from "../infrastructure/supabase/supabaseSyncAdapter";
+import { telemetry } from "../infrastructure/telemetry/telemetryService";
+import { useAuth } from "./AuthContext";
+import { useSefazWebView } from "./SefazWebViewContext";
+
+export type ExtractPayloadOutcome =
+  | { kind: "duplicate"; receiptId: string }
+  | { kind: "draft"; draft: ReceiptDraft; meta: ExtractNfceMeta }
+  | { kind: "queued"; pending: PendingExtraction };
+
+interface PendingReceiptSyncPayload {
+  store: Store;
+  receipt: Receipt;
+  items: ReceiptItem[];
+}
+
+interface DataContextValue extends ReceiptSnapshot {
+  shoppingList: ShoppingListItem[];
+  pendingQueue: PendingExtraction[];
+  pendingSyncCount: number;
+  isLoading: boolean;
+  initError: string | null;
+  retryInit: () => Promise<void>;
+  retryPendingCloudSync: () => Promise<void>;
+  extractToDraft: (
+    qrPayload: string,
+    source?: "qrcode" | "manual",
+    forceRefresh?: boolean
+  ) => Promise<ExtractPayloadOutcome>;
+  confirmAndSaveDraft: (draft: ReceiptDraft, extractionMode: Receipt["extractionMode"]) => Promise<string>;
+  retryPendingItem: (pendingId: string) => Promise<ExtractPayloadOutcome>;
+  dismissPendingItem: (pendingId: string) => Promise<void>;
+  updateItemCategory: (itemId: string, category: CategoryName) => Promise<void>;
+  toggleShoppingItem: (itemId: string) => Promise<void>;
+  addShoppingItem: (input: { label: string; quantity: number; unit: UnitType }) => Promise<void>;
+  removeShoppingItem: (itemId: string) => Promise<void>;
+}
+
+const DataContext = createContext<DataContextValue | null>(null);
+
+export function DataProvider({ children }: { children: React.ReactNode }) {
+  const { identity } = useAuth();
+  const sefazWebView = useSefazWebView();
+  const repos = useMemo(() => createRepositories(), []);
+  const cloudSync = useMemo(() => new SupabaseSyncAdapter(), []);
+  const remoteGateway = useMemo(() => new SupabaseNfceGateway(), []);
+  const demoGateway = useMemo(() => new DemoOfflineNfceGateway(), []);
+
+  const [isLoading, setIsLoading] = useState(true);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<ReceiptSnapshot>({
+    stores: [],
+    receipts: [],
+    items: [],
+    canonicalProducts: [],
+    aliases: [],
+  });
+  const [shoppingList, setShoppingList] = useState<ShoppingListItem[]>([]);
+  const [pendingQueue, setPendingQueue] = useState<PendingExtraction[]>([]);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const syncingRef = useRef(false);
+
+  const refresh = useCallback(async () => {
+    const [recSnap, sl, queue, syncQueue] = await Promise.all([
+      repos.receiptRepo.getSnapshot(),
+      repos.shoppingListRepo.getAll(),
+      repos.offlineQueueRepo.getAll(),
+      repos.syncQueueRepo.getAll(),
+    ]);
+    setSnapshot(recSnap);
+    setShoppingList(sl);
+    setPendingQueue(queue);
+    setPendingSyncCount(syncQueue.length);
+  }, [repos]);
+
+  const initializeRepositories = useCallback(async () => {
+    setIsLoading(true);
+    setInitError(null);
+    try {
+      await repos.receiptRepo.init();
+      await repos.shoppingListRepo.init();
+      await repos.offlineQueueRepo.init();
+      await repos.syncQueueRepo.init();
+      await refresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Não foi possível abrir o banco local.";
+      telemetry.captureException(err, {
+        area: "sqlite_init",
+        severity: "fatal",
+        eventName: "sqlite_init_failed",
+      });
+      setInitError(msg);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [repos, refresh]);
+
+  useEffect(() => {
+    void initializeRepositories();
+  }, [initializeRepositories]);
+
+  const retryPendingCloudSync = useCallback(async () => {
+    if (!identity || syncingRef.current) return;
+    syncingRef.current = true;
+    try {
+      const items = await repos.syncQueueRepo.getAll();
+      for (const entry of items) {
+        try {
+          if (entry.entityType === "receipt") {
+            const payload = JSON.parse(
+              entry.payloadJson
+            ) as PendingReceiptSyncPayload;
+            await cloudSync.syncReceipt(
+              identity.userId,
+              payload.store,
+              payload.receipt,
+              payload.items
+            );
+          } else {
+            const payload = JSON.parse(entry.payloadJson) as ShoppingListItem;
+            await cloudSync.syncShoppingItem(identity.userId, payload);
+          }
+          await repos.syncQueueRepo.remove(entry.id);
+          telemetry.trackEvent({
+            eventName: "cloud_sync_recovered",
+            severity: "info",
+            area: "cloud_sync",
+            metadata: {
+              entityType: entry.entityType,
+              entityId: entry.entityId,
+              retryCount: entry.retryCount + 1,
+            },
+          });
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : "Erro ao sincronizar.";
+          await repos.syncQueueRepo.markFailed(entry.id, message);
+          telemetry.captureException(err, {
+            area: "cloud_sync",
+            severity: "warn",
+            eventName: "cloud_sync_failed",
+            extra: {
+              entityType: entry.entityType,
+              entityId: entry.entityId,
+              retryCount: entry.retryCount + 1,
+            },
+          });
+        }
+      }
+      await refresh();
+    } finally {
+      syncingRef.current = false;
+    }
+  }, [cloudSync, identity, refresh, repos]);
+
+  useEffect(() => {
+    if (identity && pendingSyncCount > 0) {
+      void retryPendingCloudSync();
+    }
+  }, [identity, pendingSyncCount, retryPendingCloudSync]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (nextState: AppStateStatus) => {
+      if (nextState === "active" && identity) {
+        void retryPendingCloudSync();
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [identity, retryPendingCloudSync]);
+
+  const extractToDraft = useCallback(
+    async (
+      qrPayload: string,
+      source: "qrcode" | "manual" = "qrcode",
+      forceRefresh = false
+    ): Promise<ExtractPayloadOutcome> => {
+      const requestId = createRequestId();
+      const startedAt = Date.now();
+      const extractedKey = extractNfceFromQr(qrPayload);
+      const maskedKey = maskAccessKey(extractedKey?.accessKey);
+      const uf = extractedKey?.parsedKey.uf ?? null;
+
+      telemetry.addBreadcrumb("nfce_extraction", "started", {
+        requestId,
+        source,
+        forceRefresh,
+        uf,
+        maskedKey,
+      });
+
+      if (extractedKey) {
+        const existing = await repos.receiptRepo.findReceiptByAccessKey(
+          extractedKey.accessKey
+        );
+        if (existing) {
+          telemetry.trackEvent({
+            eventName: "nfce_extraction_completed",
+            severity: "info",
+            area: "nfce_extraction",
+            requestId,
+            metadata: { outcome: "duplicate", uf, source, durationMs: Date.now() - startedAt },
+          });
+          return { kind: "duplicate", receiptId: existing.id };
+        }
+      }
+
+      const gateway = identity ? remoteGateway : demoGateway;
+      try {
+        let response;
+        if (identity) {
+          if (!forceRefresh && extractedKey?.accessKey && remoteGateway.checkCache) {
+            const cached = await remoteGateway.checkCache(qrPayload, requestId);
+            if (cached) {
+              if (cached.draft.accessKey) {
+                const existingAfter = await repos.receiptRepo.findReceiptByAccessKey(
+                  cached.draft.accessKey
+                );
+                if (existingAfter) {
+                  return { kind: "duplicate", receiptId: existingAfter.id };
+                }
+              }
+              telemetry.trackEvent({
+                eventName: "nfce_extraction_completed",
+                severity: "info",
+                area: "nfce_extraction",
+                requestId: cached.meta.requestId ?? requestId,
+                metadata: {
+                  outcome: "draft",
+                  cacheHit: true,
+                  extractionMode: cached.meta.extractionMode,
+                  uf,
+                  source,
+                  durationMs: Date.now() - startedAt,
+                },
+              });
+              return {
+                kind: "draft",
+                draft: { ...cached.draft, source },
+                meta: { ...cached.meta, requestId: cached.meta.requestId ?? requestId },
+              };
+            }
+          }
+
+          if (sefazWebView.isSupported && extractedKey?.qrUrl) {
+            const clientHtml = await sefazWebView.fetchHtml(
+              extractedKey.qrUrl,
+              requestId
+            );
+            response = await remoteGateway.extract(
+              qrPayload,
+              forceRefresh,
+              clientHtml,
+              requestId
+            );
+          } else {
+            response = await remoteGateway.extract(
+              qrPayload,
+              forceRefresh,
+              undefined,
+              requestId
+            );
+          }
+        } else {
+          response = await gateway.extract(
+            qrPayload,
+            forceRefresh,
+            undefined,
+            requestId
+          );
+        }
+
+        if (response.draft.accessKey) {
+          const existingAfter = await repos.receiptRepo.findReceiptByAccessKey(
+            response.draft.accessKey
+          );
+          if (existingAfter) {
+            return { kind: "duplicate", receiptId: existingAfter.id };
+          }
+        }
+
+        const effectiveRequestId = response.meta.requestId ?? requestId;
+        telemetry.trackEvent({
+          eventName: "nfce_extraction_completed",
+          severity: "info",
+          area: "nfce_extraction",
+          requestId: effectiveRequestId,
+          metadata: {
+            outcome: "draft",
+            cacheHit: response.meta.cacheHit,
+            extractionMode: response.meta.extractionMode,
+            hasTotalMismatch: response.meta.hasTotalMismatch,
+            uf: response.draft.uf,
+            source,
+            itemsCount: response.draft.items.length,
+            durationMs: Date.now() - startedAt,
+          },
+        });
+        return {
+          kind: "draft",
+          draft: { ...response.draft, source },
+          meta: { ...response.meta, requestId: effectiveRequestId },
+        };
+      } catch (err) {
+        if (
+          err instanceof NfceGatewayError &&
+          (err.code === "NETWORK_ERROR" || err.code === "SEFAZ_UNAVAILABLE")
+        ) {
+          const entry: PendingExtraction = {
+            id: `pend-${Date.now()}`,
+            qrPayload: qrPayload.trim(),
+            accessKey: extractedKey?.accessKey ?? null,
+            status: "pending",
+            lastError: err.message,
+            capturedAt: new Date().toISOString(),
+          };
+          await repos.offlineQueueRepo.enqueue(entry);
+          await refresh();
+          telemetry.trackEvent({
+            eventName: "nfce_extraction_queued",
+            severity: "warn",
+            area: "nfce_extraction",
+            requestId: err.requestId ?? requestId,
+            errorCode: err.code,
+            metadata: { uf, source, durationMs: Date.now() - startedAt },
+          });
+          return { kind: "queued", pending: entry };
+        }
+        const errorCode =
+          err instanceof NfceGatewayError ? err.code : "UNKNOWN_ERROR";
+        const effectiveRequestId =
+          err instanceof NfceGatewayError ? err.requestId ?? requestId : requestId;
+        if (errorCode !== "CLIENT_CANCELLED") {
+          telemetry.trackEvent({
+            eventName: "nfce_extraction_failed",
+            severity:
+              errorCode === "SEFAZ_CAPTCHA_REQUIRED" ||
+              errorCode === "SEFAZ_BLOCKED" ||
+              errorCode === "INVALID_QR_PAYLOAD"
+                ? "warn"
+                : "error",
+            area: "nfce_extraction",
+            requestId: effectiveRequestId,
+            errorCode,
+            message: err instanceof Error ? err.message : String(err),
+            metadata: { uf, source, durationMs: Date.now() - startedAt },
+          });
+        }
+        throw err;
+      }
+    },
+    [demoGateway, identity, refresh, remoteGateway, repos, sefazWebView]
+  );
+
+  const enqueueSyncFailure = useCallback(
+    async (
+      entityType: PendingCloudSyncItem["entityType"],
+      entityId: string,
+      payload: unknown,
+      err: unknown
+    ) => {
+      const errorMessage =
+        err instanceof Error ? err.message : "Erro ao sincronizar.";
+      telemetry.captureException(err, {
+        area: "cloud_sync",
+        eventName: "cloud_sync_failed",
+        extra: { entityType, entityId },
+      });
+      await repos.syncQueueRepo.upsert({
+        id: `sync-${entityType}-${entityId}`,
+        entityType,
+        entityId,
+        payloadJson: JSON.stringify(payload),
+        retryCount: 1,
+        lastError: errorMessage,
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [repos]
+  );
+
+  const confirmAndSaveDraft = useCallback(
+    async (
+      draft: ReceiptDraft,
+      extractionMode: Receipt["extractionMode"]
+    ): Promise<string> => {
+      const existingStore = snapshot.stores.find((s) => s.cnpj === draft.cnpj);
+      const store: Store = existingStore ?? {
+        id: `store-${draft.cnpj.replace(/\D/g, "") || Date.now()}`,
+        cnpj: draft.cnpj,
+        name: draft.storeName,
+        shortName: draft.storeName.split(" ").slice(0, 2).join(" "),
+      };
+
+      const receiptId = `rec-${Date.now()}`;
+      const receiptItems: ReceiptItem[] = draft.items.map((it, idx) => ({
+        id: `item-${receiptId}-${idx + 1}`,
+        receiptId,
+        rawName: it.rawName,
+        cleanName: it.cleanName,
+        normalizedName: it.normalizedName,
+        canonicalKey: it.canonicalKey,
+        canonicalDisplayName: it.canonicalDisplayName,
+        category: it.category,
+        quantity: it.quantity,
+        unit: it.unit,
+        unitPrice: it.unitPrice,
+        totalPrice: it.totalPrice,
+        lineIndex: it.lineIndex || idx + 1,
+      }));
+
+      const receipt: Receipt = {
+        id: receiptId,
+        accessKey: draft.accessKey || `manual-${Date.now()}`,
+        storeId: store.id,
+        purchasedAt: draft.purchasedAt,
+        subtotalAmount: draft.subtotalAmount,
+        discountAmount: draft.discountAmount,
+        totalAmount: draft.paidTotalAmount,
+        itemCount: receiptItems.length,
+        source: draft.source,
+        extractionMode,
+      };
+
+      await repos.receiptRepo.saveReceiptWithItems(store, receipt, receiptItems);
+      if (identity) {
+        try {
+          await cloudSync.syncReceipt(identity.userId, store, receipt, receiptItems);
+        } catch (err) {
+          await enqueueSyncFailure(
+            "receipt",
+            receipt.id,
+            { store, receipt, items: receiptItems } satisfies PendingReceiptSyncPayload,
+            err
+          );
+        }
+      }
+      await refresh();
+      return receiptId;
+    },
+    [cloudSync, enqueueSyncFailure, identity, refresh, repos, snapshot.stores]
+  );
+
+  const retryPendingItem = useCallback(
+    async (pendingId: string): Promise<ExtractPayloadOutcome> => {
+      const item = pendingQueue.find((p) => p.id === pendingId);
+      if (!item) throw new Error("Item pendente não encontrado.");
+      const outcome = await extractToDraft(item.qrPayload, "qrcode");
+      if (outcome.kind !== "queued") {
+        await repos.offlineQueueRepo.remove(pendingId);
+        await refresh();
+      }
+      return outcome;
+    },
+    [extractToDraft, pendingQueue, refresh, repos]
+  );
+
+  const dismissPendingItem = useCallback(
+    async (pendingId: string) => {
+      await repos.offlineQueueRepo.remove(pendingId);
+      await refresh();
+    },
+    [refresh, repos]
+  );
+
+  const updateItemCategory = useCallback(
+    async (itemId: string, category: CategoryName) => {
+      await repos.receiptRepo.updateItemCategory(itemId, category);
+      await refresh();
+    },
+    [refresh, repos]
+  );
+
+  const toggleShoppingItem = useCallback(
+    async (itemId: string) => {
+      const target = shoppingList.find((i) => i.id === itemId);
+      if (!target) return;
+      await repos.shoppingListRepo.toggle(itemId, !target.checked);
+      await refresh();
+    },
+    [refresh, repos, shoppingList]
+  );
+
+  const addShoppingItem = useCallback(
+    async (input: { label: string; quantity: number; unit: UnitType }) => {
+      const normalized = normalizeProductName(input.label);
+      const matchedCanonical = snapshot.canonicalProducts.find(
+        (c) =>
+          c.canonicalKey === normalized ||
+          normalizeProductName(c.displayName).includes(normalized) ||
+          normalized.includes(normalizeProductName(c.displayName))
+      );
+      const item: ShoppingListItem = {
+        id: `sl-${Date.now()}`,
+        canonicalKey: matchedCanonical?.canonicalKey ?? null,
+        label: input.label.trim(),
+        quantity: input.quantity,
+        unit: input.unit,
+        checked: false,
+        createdAt: new Date().toISOString(),
+      };
+      await repos.shoppingListRepo.add(item);
+      if (identity) {
+        try {
+          await cloudSync.syncShoppingItem(identity.userId, item);
+        } catch (err) {
+          await enqueueSyncFailure("shopping_item", item.id, item, err);
+        }
+      }
+      await refresh();
+    },
+    [cloudSync, enqueueSyncFailure, identity, refresh, repos, snapshot.canonicalProducts]
+  );
+
+  const removeShoppingItem = useCallback(
+    async (itemId: string) => {
+      await repos.shoppingListRepo.remove(itemId);
+      await refresh();
+    },
+    [refresh, repos]
+  );
+
+  return (
+    <DataContext.Provider
+      value={{
+        ...snapshot,
+        shoppingList,
+        pendingQueue,
+        pendingSyncCount,
+        isLoading,
+        initError,
+        retryInit: initializeRepositories,
+        retryPendingCloudSync,
+        extractToDraft,
+        confirmAndSaveDraft,
+        retryPendingItem,
+        dismissPendingItem,
+        updateItemCategory,
+        toggleShoppingItem,
+        addShoppingItem,
+        removeShoppingItem,
+      }}
+    >
+      {children}
+    </DataContext.Provider>
+  );
+}
+
+export function useAppData(): DataContextValue {
+  const ctx = useContext(DataContext);
+  if (!ctx) throw new Error("useAppData deve ser usado dentro de DataProvider.");
+  return ctx;
+}

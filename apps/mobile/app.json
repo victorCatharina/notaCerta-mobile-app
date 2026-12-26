@@ -1,0 +1,45 @@
+{
+  "expo": {
+    "name": "NotaCerta",
+    "slug": "notacerta",
+    "scheme": "notacerta",
+    "version": "2.0.0",
+    "orientation": "portrait",
+    "icon": "../../assets/icon.png",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#1F6E50",
+        "foregroundImage": "../../assets/android-icon-foreground.png",
+        "backgroundImage": "../../assets/android-icon-background.png",
+        "monochromeImage": "../../assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "../../assets/favicon.png",
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Permitir acesso à câmera para ler o QR Code de notas fiscais (NFC-e)."
+        }
+      ],
+      "expo-sqlite",
+      [
+        "@sentry/react-native",
+        {
+          "organization": "victor-catharina",
+          "project": "notacerta-mobile"
+        }
+      ],
+      "expo-status-bar"
+    ]
+  }
+}
