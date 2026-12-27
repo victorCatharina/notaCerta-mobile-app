@@ -12,7 +12,12 @@ export type ClientTelemetryEventName =
   | "nfce_extraction_failed"
   | "nfce_extraction_queued"
   | "sefaz_direct_fetch_completed"
-  | "sefaz_webview_completed";
+  | "sefaz_webview_completed"
+  | "community_ingest_completed"
+  | "manual_price_report_submitted"
+  | "price_observation_voted"
+  | "catalog_merge_suggested"
+  | "receipt_deleted";
 
 export interface TelemetryEventPayload {
   eventName: ClientTelemetryEventName;

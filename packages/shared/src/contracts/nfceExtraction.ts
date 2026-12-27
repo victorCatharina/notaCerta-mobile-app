@@ -25,6 +25,8 @@ export interface ExtractNfceMeta {
   extractionMode: ExtractionMode;
   aiItemsEnriched: number;
   catalogCacheHits: number;
+  gtinCacheHits?: number;
+  trgmCandidatesUsed?: number;
   estimatedTokens: number;
   hasTotalMismatch: boolean;
   requestId?: string;

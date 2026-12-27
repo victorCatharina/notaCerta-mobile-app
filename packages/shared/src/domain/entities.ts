@@ -14,6 +14,26 @@ export interface Store {
   shortName: string;
 }
 
+export interface StoreAddress {
+  raw: string;
+  street?: string | null;
+  neighborhood?: string | null;
+  city?: string | null;
+  uf?: string | null;
+  postalCode?: string | null;
+}
+
+export interface ProductVariant {
+  variantKey: string;
+  canonicalKey: string;
+  displayName: string;
+  brand?: string | null;
+  flavorOrType?: string | null;
+  packSize?: number | null;
+  packUnit?: UnitType | null;
+  gtinEan?: string | null;
+}
+
 export interface Receipt {
   id: string;
   accessKey: string;
@@ -25,6 +45,8 @@ export interface Receipt {
   itemCount: number;
   source: "seed" | "qrcode" | "manual";
   extractionMode: ExtractionMode;
+  updatedAt?: string;
+  deletedAt?: string | null;
 }
 
 export interface ReceiptItem {
@@ -35,6 +57,13 @@ export interface ReceiptItem {
   normalizedName: string;
   canonicalKey: string;
   canonicalDisplayName: string;
+  variantKey?: string | null;
+  variantDisplayName?: string | null;
+  brand?: string | null;
+  packSize?: number | null;
+  packUnit?: UnitType | null;
+  gtinEan?: string | null;
+  lineDiscount?: number;
   category: CategoryName;
   quantity: number;
   unit: UnitType;
@@ -74,6 +103,13 @@ export interface DraftItem {
   normalizedName: string;
   canonicalKey: string;
   canonicalDisplayName: string;
+  variantKey?: string | null;
+  variantDisplayName?: string | null;
+  brand?: string | null;
+  packSize?: number | null;
+  packUnit?: UnitType | null;
+  gtinEan?: string | null;
+  lineDiscount?: number;
   category: CategoryName;
   quantity: number;
   unit: UnitType;
@@ -87,6 +123,7 @@ export interface ReceiptDraft {
   uf: string;
   storeName: string;
   cnpj: string;
+  storeAddress?: StoreAddress | null;
   purchasedAt: string;
   subtotalAmount: number;
   discountAmount: number;

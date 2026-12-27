@@ -6,25 +6,35 @@ import {
   calculateCategoryBreakdown,
   calculateMonthlySummary,
   categorizeItem,
+  checkPriceOutlier,
   classifySefazHtml,
+  classifyXrayPrice,
   coerceCategory,
   compareProductPrices,
   COMPRAS_MERCADO_HEADERS,
   computeAvailablePeriodsFromReceipts,
   computeMod11CheckDigit,
+  computePromoMetrics,
+  consolidateItemsForCommunity,
   createRequestId,
   deduplicatePendingExtractions,
   extractNfceFromQr,
   extractYearMonthFromIso,
+  formatDistanceKm,
+  formatGeoScopeNotice,
   formatItemsToComprasMercadoRows,
   formatPeriodLongLabel,
   formatPeriodPillLabel,
+  formatRelativeAgePtBr,
   groupPeriodsByYear,
+  isValidGtin,
   isValidYearMonth,
   maskAccessKey,
+  normalizeGtin,
   normalizeSefazUrl,
   normalizeUnit,
   optimizeShoppingList,
+  optimizeShoppingListWithCommunity,
   parseAccessKey,
   parsePtBrDateTimeToIso,
   parseYearMonth,
@@ -42,6 +52,7 @@ import {
   SEED_SHOPPING_LIST,
   SEED_STORES,
   toComprasMercadoCsv,
+  truncateToHourIso,
   upsertPendingExtractionInList,
 } from "../../index";
 
@@ -466,4 +477,340 @@ test("period formatting, grouping, computation and selection rules", () => {
   assert.equal(reconcileSelectedPeriod("2026-01", periods), "2026-01");
   assert.equal(reconcileSelectedPeriod("2024-03", periods), "2026-11");
   assert.equal(reconcileSelectedPeriod("2024-03", []), "all");
+});
+
+test("normalizeGtin and isValidGtin validate GS1 codes and reject SKUs and scale barcodes", () => {
+  assert.equal(normalizeGtin("7891000100103"), "7891000100103");
+  assert.equal(normalizeGtin("789.49000-11517"), "7894900011517");
+  assert.equal(normalizeGtin("78912342"), "78912342");
+  assert.equal(normalizeGtin("17891000100100"), "17891000100100");
+  assert.equal(isValidGtin("7891000100103"), true);
+
+  // Invalid check digit
+  assert.equal(normalizeGtin("7891000100104"), null);
+  assert.equal(isValidGtin("78912340"), false);
+
+  // Brazilian variable-weight scale barcode (starts with 2, valid GS1 DV)
+  assert.equal(normalizeGtin("2012345008977"), null);
+
+  // Short internal store SKU, all zeros, wrong length, empty
+  assert.equal(normalizeGtin("00412"), null);
+  assert.equal(normalizeGtin("0000000000000"), null);
+  assert.equal(normalizeGtin("123456789012"), null);
+  assert.equal(normalizeGtin(""), null);
+  assert.equal(normalizeGtin(null), null);
+});
+
+test("consolidateItemsForCommunity computes weighted effective unit price per (canonical, variant, unit)", () => {
+  // 1. Ovos Bregantin passed twice at same unit price
+  const ovos = consolidateItemsForCommunity([
+    {
+      canonicalKey: "ovos-brancos-12un",
+      variantKey: "ovos-bregantin-branco-12un",
+      unit: "UN",
+      quantity: 1,
+      unitPrice: 6.48,
+      totalPrice: 6.48,
+    },
+    {
+      canonicalKey: "ovos-brancos-12un",
+      variantKey: "ovos-bregantin-branco-12un",
+      unit: "UN",
+      quantity: 1,
+      unitPrice: 6.48,
+      totalPrice: 6.48,
+    },
+  ]);
+  assert.deepEqual(ovos, [
+    {
+      canonicalKey: "ovos-brancos-12un",
+      variantKey: "ovos-bregantin-branco-12un",
+      unit: "UN",
+      totalQuantity: 2,
+      effectiveTotal: 12.96,
+      effectiveUnitPrice: 6.48,
+      sourceLinesCount: 2,
+    },
+  ]);
+
+  // 2. Peito de Frango weighed in two KG trays
+  const frango = consolidateItemsForCommunity([
+    {
+      canonicalKey: "peito-frango-fatiado",
+      unit: "KG",
+      quantity: 0.3,
+      unitPrice: 29.9,
+      totalPrice: 8.97,
+    },
+    {
+      canonicalKey: "peito-frango-fatiado",
+      unit: "KG",
+      quantity: 0.298,
+      unitPrice: 29.9,
+      totalPrice: 8.91,
+    },
+  ]);
+  assert.equal(frango.length, 1);
+  assert.equal(frango[0]?.variantKey, null);
+  assert.equal(frango[0]?.totalQuantity, 0.598);
+  assert.equal(frango[0]?.effectiveTotal, 17.88);
+  assert.equal(frango[0]?.effectiveUnitPrice, 29.9);
+  assert.equal(frango[0]?.sourceLinesCount, 2);
+
+  // 3. Creme de Leite with explicit line discount on the second line
+  const creme = consolidateItemsForCommunity([
+    {
+      canonicalKey: "creme-de-leite-200g",
+      variantKey: "creme-de-leite-italac-200g",
+      unit: "UN",
+      quantity: 2,
+      unitPrice: 3.59,
+      totalPrice: 7.18,
+      lineDiscount: 0,
+    },
+    {
+      canonicalKey: "creme-de-leite-200g",
+      variantKey: "creme-de-leite-italac-200g",
+      unit: "UN",
+      quantity: 1,
+      unitPrice: 3.59,
+      totalPrice: 3.59,
+      lineDiscount: 0.6,
+    },
+  ]);
+  assert.deepEqual(creme, [
+    {
+      canonicalKey: "creme-de-leite-200g",
+      variantKey: "creme-de-leite-italac-200g",
+      unit: "UN",
+      totalQuantity: 3,
+      effectiveTotal: 10.17,
+      effectiveUnitPrice: 3.39,
+      sourceLinesCount: 2,
+    },
+  ]);
+
+  // 4. Keeps distinct variants and distinct units separate; drops invalid lines
+  const mixed = consolidateItemsForCommunity([
+    {
+      canonicalKey: "leite-longa-vida-1l",
+      variantKey: "leite-piracanjuba-integral-1l",
+      unit: "UN",
+      quantity: 1,
+      unitPrice: 5.69,
+      totalPrice: 5.69,
+    },
+    {
+      canonicalKey: "leite-longa-vida-1l",
+      variantKey: "leite-italac-desnatado-1l",
+      unit: "UN",
+      quantity: 1,
+      unitPrice: 3.99,
+      totalPrice: 3.99,
+    },
+    {
+      canonicalKey: "cebola",
+      unit: "KG",
+      quantity: 1,
+      unitPrice: 9.0,
+      totalPrice: 9.0,
+    },
+    {
+      canonicalKey: "cebola",
+      unit: "UN",
+      quantity: 1,
+      unitPrice: 2.0,
+      totalPrice: 2.0,
+    },
+    {
+      canonicalKey: "item-desconto-total",
+      unit: "UN",
+      quantity: 1,
+      unitPrice: 5.0,
+      totalPrice: 5.0,
+      lineDiscount: 5.0,
+    },
+    {
+      canonicalKey: "item-qtd-zero",
+      unit: "UN",
+      quantity: 0,
+      unitPrice: 5.0,
+      totalPrice: 5.0,
+    },
+    {
+      canonicalKey: "   ",
+      unit: "UN",
+      quantity: 1,
+      unitPrice: 5.0,
+      totalPrice: 5.0,
+    },
+  ]);
+  assert.equal(mixed.length, 4);
+});
+
+test("truncateToHourIso truncates offsets and UTC timestamps to full UTC hour", () => {
+  assert.equal(
+    truncateToHourIso("2026-11-14T21:34:56-03:00"),
+    "2026-11-15T00:00:00.000Z"
+  );
+  assert.equal(
+    truncateToHourIso("2026-11-14T15:59:59.999Z"),
+    "2026-11-14T15:00:00.000Z"
+  );
+  assert.match(
+    truncateToHourIso("invalid-date"),
+    /^\d{4}-\d{2}-\d{2}T\d{2}:00:00\.000Z$/
+  );
+});
+
+test("computePromoMetrics flags >= 15% below 30d median as promotion", () => {
+  assert.deepEqual(computePromoMetrics(8.5, 10.0), {
+    isPromo: true,
+    promoDiscountPct: 15,
+  });
+  assert.deepEqual(computePromoMetrics(7.25, 10.0), {
+    isPromo: true,
+    promoDiscountPct: 27.5,
+  });
+  assert.deepEqual(computePromoMetrics(8.6, 10.0), {
+    isPromo: false,
+    promoDiscountPct: null,
+  });
+  assert.deepEqual(computePromoMetrics(8.5, null), {
+    isPromo: false,
+    promoDiscountPct: null,
+  });
+  assert.deepEqual(computePromoMetrics(0, 10.0), {
+    isPromo: false,
+    promoDiscountPct: null,
+  });
+});
+
+test("communityAnalytics helpers classify xray prices, cold-start notices, relative ages and distances", () => {
+  assert.equal(classifyXrayPrice(9.0, 10.0), "good_deal");
+  assert.equal(classifyXrayPrice(9.5, 10.0), "good_deal");
+  assert.equal(classifyXrayPrice(10.0, 10.0), "average");
+  assert.equal(classifyXrayPrice(10.8, 10.0), "average");
+  assert.equal(classifyXrayPrice(10.9, 10.0), "expensive");
+  assert.equal(classifyXrayPrice(10.0, null), "no_data");
+
+  assert.equal(formatGeoScopeNotice("radius", 5, "Campinas", "SP"), null);
+  assert.ok(
+    formatGeoScopeNotice("city", 5, "Campinas", "SP")?.includes("Campinas")
+  );
+  assert.ok(formatGeoScopeNotice("state", 5, null, "SP")?.includes("SP"));
+  assert.ok(formatGeoScopeNotice("none", 5)?.includes("registros comunitários"));
+
+  const now = new Date("2026-12-27T18:00:00.000Z").getTime();
+  assert.equal(
+    formatRelativeAgePtBr("2026-12-27T17:58:00.000Z", now),
+    "agora há pouco"
+  );
+  assert.equal(
+    formatRelativeAgePtBr("2026-12-27T17:30:00.000Z", now),
+    "há 30 min"
+  );
+  assert.equal(
+    formatRelativeAgePtBr("2026-12-27T14:00:00.000Z", now),
+    "há 4h"
+  );
+  assert.equal(formatRelativeAgePtBr("2026-12-26T15:00:00.000Z", now), "ontem");
+  assert.equal(
+    formatRelativeAgePtBr("2026-12-24T12:00:00.000Z", now),
+    "há 3 dias"
+  );
+
+  assert.equal(formatDistanceKm(0.42), "420 m");
+  assert.equal(formatDistanceKm(2.36), "2,4 km");
+  assert.equal(formatDistanceKm(null), null);
+});
+
+test("optimizeShoppingListWithCommunity prefers community offers and falls back to personal history", () => {
+  const plan = optimizeShoppingListWithCommunity(
+    [
+      {
+        id: "li-1",
+        canonicalKey: "cebola",
+        label: "Cebola",
+        quantity: 2,
+        unit: "KG",
+        checked: false,
+        createdAt: "2026-12-27T10:00:00.000Z",
+      },
+      {
+        id: "li-2",
+        canonicalKey: "leite-longa-vida-1l",
+        label: "Leite 1L",
+        quantity: 1,
+        unit: "UN",
+        checked: true,
+        createdAt: "2026-12-27T10:01:00.000Z",
+      },
+    ],
+    [
+      {
+        canonicalKey: "cebola",
+        communityStoreId: 99,
+        storeName: "Atacadão Centro",
+        distanceKm: 1.8,
+        isFavoriteStore: true,
+        unitPrice: 7.5,
+        maxUnitPrice: 9.9,
+        unit: "KG",
+        isPromo: true,
+        observedAt: "2026-12-27T12:00:00.000Z",
+        scopeApplied: "radius",
+      },
+    ],
+    SEED_ITEMS,
+    SEED_RECEIPTS,
+    SEED_STORES,
+    SEED_CANONICAL_PRODUCTS
+  );
+
+  const communityGroup = plan.groups.find((g) => g.storeId === "community-99");
+  assert.ok(communityGroup);
+  assert.equal(communityGroup.subtotal, 15.0);
+  assert.ok(communityGroup.items[0]?.note.includes("Comunidade"));
+  assert.ok(communityGroup.items[0]?.note.includes("Promoção"));
+  assert.ok(communityGroup.items[0]?.note.includes("1,8 km"));
+
+  const fallbackGroup = plan.groups.find((g) => g.storeId === "store-cavicchiolli");
+  assert.ok(fallbackGroup);
+  assert.ok(fallbackGroup.items[0]?.note.includes("Meu histórico"));
+  assert.equal(plan.checkedCount, 1);
+  assert.ok(plan.estimatedSavings >= 4.8);
+});
+
+test("checkPriceOutlier flags >3x and <0.25x deviations from 30d median", () => {
+  assert.deepEqual(checkPriceOutlier(30.1, 10), {
+    isOutlier: true,
+    reason: "too_high",
+    ratio: 3.01,
+  });
+  assert.deepEqual(checkPriceOutlier(2.4, 10), {
+    isOutlier: true,
+    reason: "too_low",
+    ratio: 0.24,
+  });
+  assert.deepEqual(checkPriceOutlier(10, 10), {
+    isOutlier: false,
+    reason: null,
+    ratio: 1,
+  });
+  assert.deepEqual(checkPriceOutlier(30, 10), {
+    isOutlier: false,
+    reason: null,
+    ratio: 3,
+  });
+  assert.deepEqual(checkPriceOutlier(2.5, 10), {
+    isOutlier: false,
+    reason: null,
+    ratio: 0.25,
+  });
+  assert.deepEqual(checkPriceOutlier(15, null), {
+    isOutlier: false,
+    reason: null,
+    ratio: null,
+  });
 });
