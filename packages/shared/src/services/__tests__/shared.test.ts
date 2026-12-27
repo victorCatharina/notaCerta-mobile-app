@@ -5,6 +5,7 @@ import {
   calculateCategoryBreakdown,
   calculateMonthlySummary,
   categorizeItem,
+  classifySefazHtml,
   coerceCategory,
   compareProductPrices,
   COMPRAS_MERCADO_HEADERS,
@@ -13,6 +14,7 @@ import {
   extractNfceFromQr,
   formatItemsToComprasMercadoRows,
   maskAccessKey,
+  normalizeSefazUrl,
   normalizeUnit,
   optimizeShoppingList,
   parseAccessKey,
@@ -138,4 +140,73 @@ test("telemetry helpers mask fiscal keys, strip SEFAZ query params, scrub secret
   const id2 = createRequestId();
   assert.match(id1, /^nc_[a-z0-9]+_[a-z0-9]+$/);
   assert.notEqual(id1, id2);
+});
+
+test("normalizeSefazUrl trims whitespace and encodes pipes as %7C", () => {
+  assert.equal(
+    normalizeSefazUrl("  https://www.nfce.fazenda.sp.gov.br/q?p=123|2|1|1|HASH  "),
+    "https://www.nfce.fazenda.sp.gov.br/q?p=123%7C2%7C1%7C1%7CHASH"
+  );
+});
+
+test("classifySefazHtml detects receipt, captcha, not_found, blocked, and incomplete", () => {
+  const tabResultHtml = `
+    <html><body>
+      <table id="tabResult">
+        <tr><td><span class="txtTit">Cebola</span><span class="valor">5,00</span></td></tr>
+      </table>
+      <div>Valor a pagar R$ 5,00</div>
+    </body></html>
+  `;
+  assert.equal(classifySefazHtml(tabResultHtml), "receipt");
+
+  const genericReceiptHtml = `
+    <html><body>
+      <div>SUPERMERCADO EXEMPLO LTDA CNPJ: 01.707.818/0006-16</div>
+      <div>${"Item exemplo de compra no supermercado com descrição longa. ".repeat(6)}</div>
+      <div>Qtd. total de itens: 10 Valor a pagar R$: 150,00</div>
+      <div>Chave de acesso: 3526 1101 7078 1800 0616 6560 2000 0377 2016 0207 9847</div>
+    </body></html>
+  `;
+  assert.equal(classifySefazHtml(genericReceiptHtml), "receipt");
+
+  const captchaHtml = `
+    <html><body>
+      <div class="g-recaptcha" data-sitekey="abc"></div>
+      <p>Verificação de segurança necessária para consultar a nota fiscal.</p>
+    </body></html>
+  `;
+  assert.equal(classifySefazHtml(captchaHtml), "captcha");
+
+  const notFoundHtml = `
+    <html><body>
+      <div><h1>Atenção</h1><p>Nota fiscal não encontrada na base de dados da SEFAZ.</p></div>
+    </body></html>
+  `;
+  assert.equal(classifySefazHtml(notFoundHtml), "not_found");
+
+  const f5BlockedHtml = `
+    <html><body>
+      <h1>The requested URL was rejected</h1>
+      <p>Please consult with your administrator. Your support ID is 1234567890.</p>
+    </body></html>
+  `;
+  assert.equal(classifySefazHtml(f5BlockedHtml), "blocked");
+
+  const deniedBlockedHtml = `
+    <html><body>
+      <h2>Acesso negado</h2>
+      <p>Sua consulta foi bloqueada temporariamente por excesso de requisições.</p>
+    </body></html>
+  `;
+  assert.equal(classifySefazHtml(deniedBlockedHtml), "blocked");
+
+  assert.equal(classifySefazHtml(""), "incomplete");
+  assert.equal(classifySefazHtml("<html><body>carregando...</body></html>"), "incomplete");
+  assert.equal(
+    classifySefazHtml(
+      "<html><body><div id='app'>Aguarde, redirecionando para a consulta pública da NFC-e...</div></body></html>"
+    ),
+    "incomplete"
+  );
 });

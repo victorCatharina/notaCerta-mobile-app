@@ -11,6 +11,7 @@ export type ClientTelemetryEventName =
   | "nfce_extraction_completed"
   | "nfce_extraction_failed"
   | "nfce_extraction_queued"
+  | "sefaz_direct_fetch_completed"
   | "sefaz_webview_completed";
 
 export interface TelemetryEventPayload {

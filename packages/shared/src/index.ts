@@ -3,6 +3,7 @@ export * from "./domain/units";
 export * from "./domain/entities";
 export * from "./contracts/nfceExtraction";
 export * from "./services/nfceAccessKey";
+export * from "./services/sefazHtmlClassifier";
 export * from "./services/categorizer";
 export * from "./services/analytics";
 export * from "./services/sheetsExporter";
