@@ -4,6 +4,8 @@ import {
   CanonicalProduct,
   CategoryName,
   ExtractionMode,
+  matchesPendingExtraction,
+  normalizeAccessKey,
   PendingExtraction,
   ProductAlias,
   Receipt,
@@ -17,6 +19,7 @@ import {
   ShoppingListItem,
   Store,
   UnitType,
+  upsertPendingExtractionInList,
 } from "@notacerta/shared";
 import { IOfflineQueueRepository } from "../../domain/ports/IOfflineQueueRepository";
 import {
@@ -154,24 +157,52 @@ export class MemoryOfflineQueueRepository implements IOfflineQueueRepository {
   private queue: PendingExtraction[] = [];
   async init(): Promise<void> {}
   async getAll(): Promise<PendingExtraction[]> {
-    return [...this.queue];
+    return [...this.queue].sort((a, b) =>
+      b.capturedAt.localeCompare(a.capturedAt)
+    );
+  }
+  async findMatch(
+    accessKey: string | null,
+    qrPayload: string
+  ): Promise<PendingExtraction | null> {
+    const sorted = await this.getAll();
+    return (
+      sorted.find((item) =>
+        matchesPendingExtraction(item, { accessKey, qrPayload })
+      ) ?? null
+    );
   }
   async enqueue(entry: PendingExtraction): Promise<void> {
-    if (!this.queue.some((q) => q.qrPayload === entry.qrPayload)) {
-      this.queue.push(entry);
-    }
+    this.queue = upsertPendingExtractionInList(this.queue, entry);
   }
   async updateStatus(
     id: string,
     status: PendingExtraction["status"],
-    lastError: string | null
+    lastError: string | null,
+    capturedAt?: string
   ): Promise<void> {
     this.queue = this.queue.map((q) =>
-      q.id === id ? { ...q, status, lastError } : q
+      q.id === id
+        ? { ...q, status, lastError, capturedAt: capturedAt ?? q.capturedAt }
+        : q
     );
   }
   async remove(id: string): Promise<void> {
     this.queue = this.queue.filter((q) => q.id !== id);
+  }
+  async removeByMatch(
+    accessKey: string | null,
+    qrPayload?: string
+  ): Promise<void> {
+    if (!normalizeAccessKey(accessKey) && !qrPayload?.trim()) {
+      return;
+    }
+    this.queue = this.queue.filter(
+      (q) => !matchesPendingExtraction(q, { accessKey, qrPayload })
+    );
+  }
+  async clear(): Promise<void> {
+    this.queue = [];
   }
 }
 
@@ -400,7 +431,22 @@ export class SqliteShoppingListRepository implements IShoppingListRepository {
 
 export class SqliteOfflineQueueRepository implements IOfflineQueueRepository {
   async init(): Promise<void> {
-    await getSqliteDb();
+    await runInTransaction(async (db) => {
+      await db.runAsync(
+        `DELETE FROM pending_extractions
+         WHERE rowid IN (
+           SELECT rowid FROM (
+             SELECT rowid,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY COALESCE(NULLIF(TRIM(access_key), ''), TRIM(qr_payload))
+                      ORDER BY captured_at DESC, rowid DESC
+                    ) AS rn
+             FROM pending_extractions
+           )
+           WHERE rn > 1
+         )`
+      );
+    });
   }
 
   async getAll(): Promise<PendingExtraction[]> {
@@ -416,29 +462,125 @@ export class SqliteOfflineQueueRepository implements IOfflineQueueRepository {
     }));
   }
 
-  async enqueue(entry: PendingExtraction): Promise<void> {
+  async findMatch(
+    accessKey: string | null,
+    qrPayload: string
+  ): Promise<PendingExtraction | null> {
+    const normalizedAccessKey = normalizeAccessKey(accessKey);
+    const normalizedPayload = qrPayload.trim();
+    if (!normalizedAccessKey && !normalizedPayload) {
+      return null;
+    }
+
     const db = await getSqliteDb();
-    await db.runAsync(
-      "INSERT OR IGNORE INTO pending_extractions (id, qr_payload, access_key, status, last_error, captured_at) VALUES (?, ?, ?, ?, ?, ?)",
-      [entry.id, entry.qrPayload, entry.accessKey, entry.status, entry.lastError, entry.capturedAt]
-    );
+    let row: {
+      id: string; qr_payload: string; access_key: string | null;
+      status: PendingExtraction["status"]; last_error: string | null; captured_at: string;
+    } | null = null;
+
+    if (normalizedAccessKey && normalizedPayload) {
+      row = await db.getFirstAsync(
+        "SELECT id, qr_payload, access_key, status, last_error, captured_at FROM pending_extractions WHERE access_key = ? OR TRIM(qr_payload) = ? ORDER BY captured_at DESC LIMIT 1",
+        [normalizedAccessKey, normalizedPayload]
+      );
+    } else if (normalizedAccessKey) {
+      row = await db.getFirstAsync(
+        "SELECT id, qr_payload, access_key, status, last_error, captured_at FROM pending_extractions WHERE access_key = ? ORDER BY captured_at DESC LIMIT 1",
+        [normalizedAccessKey]
+      );
+    } else {
+      row = await db.getFirstAsync(
+        "SELECT id, qr_payload, access_key, status, last_error, captured_at FROM pending_extractions WHERE TRIM(qr_payload) = ? ORDER BY captured_at DESC LIMIT 1",
+        [normalizedPayload]
+      );
+    }
+
+    if (!row) return null;
+    return {
+      id: row.id, qrPayload: row.qr_payload, accessKey: row.access_key,
+      status: row.status, lastError: row.last_error, capturedAt: row.captured_at,
+    };
+  }
+
+  async enqueue(entry: PendingExtraction): Promise<void> {
+    const qrPayload = entry.qrPayload.trim();
+    const accessKey = normalizeAccessKey(entry.accessKey);
+    await runInTransaction(async (db) => {
+      if (accessKey) {
+        await db.runAsync(
+          "DELETE FROM pending_extractions WHERE id = ? OR access_key = ? OR TRIM(qr_payload) = ?",
+          [entry.id, accessKey, qrPayload]
+        );
+      } else {
+        await db.runAsync(
+          "DELETE FROM pending_extractions WHERE id = ? OR TRIM(qr_payload) = ?",
+          [entry.id, qrPayload]
+        );
+      }
+      await db.runAsync(
+        "INSERT INTO pending_extractions (id, qr_payload, access_key, status, last_error, captured_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [entry.id, qrPayload, accessKey, entry.status, entry.lastError, entry.capturedAt]
+      );
+    });
   }
 
   async updateStatus(
     id: string,
     status: PendingExtraction["status"],
-    lastError: string | null
+    lastError: string | null,
+    capturedAt?: string
   ): Promise<void> {
     const db = await getSqliteDb();
-    await db.runAsync(
-      "UPDATE pending_extractions SET status = ?, last_error = ? WHERE id = ?",
-      [status, lastError, id]
-    );
+    if (capturedAt) {
+      await db.runAsync(
+        "UPDATE pending_extractions SET status = ?, last_error = ?, captured_at = ? WHERE id = ?",
+        [status, lastError, capturedAt, id]
+      );
+    } else {
+      await db.runAsync(
+        "UPDATE pending_extractions SET status = ?, last_error = ? WHERE id = ?",
+        [status, lastError, id]
+      );
+    }
   }
 
   async remove(id: string): Promise<void> {
     const db = await getSqliteDb();
     await db.runAsync("DELETE FROM pending_extractions WHERE id = ?", [id]);
+  }
+
+  async removeByMatch(
+    accessKey: string | null,
+    qrPayload?: string
+  ): Promise<void> {
+    const normalizedAccessKey = normalizeAccessKey(accessKey);
+    const normalizedPayload = qrPayload?.trim() ?? "";
+    if (!normalizedAccessKey && !normalizedPayload) {
+      return;
+    }
+
+    const db = await getSqliteDb();
+    if (normalizedAccessKey && normalizedPayload) {
+      await db.runAsync(
+        "DELETE FROM pending_extractions WHERE access_key = ? OR TRIM(qr_payload) = ?",
+        [normalizedAccessKey, normalizedPayload]
+      );
+    } else if (normalizedAccessKey) {
+      await db.runAsync(
+        "DELETE FROM pending_extractions WHERE access_key = ?",
+        [normalizedAccessKey]
+      );
+    } else {
+      await db.runAsync(
+        "DELETE FROM pending_extractions WHERE TRIM(qr_payload) = ?",
+        [normalizedPayload]
+      );
+    }
+  }
+
+  async clear(): Promise<void> {
+    const db = await getSqliteDb();
+    await db.runAsync("DELETE FROM pending_extractions");
   }
 }
 

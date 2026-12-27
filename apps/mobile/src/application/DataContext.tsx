@@ -9,6 +9,7 @@ import React, {
 } from "react";
 import { AppState, AppStateStatus } from "react-native";
 import {
+  buildPendingExtractionId,
   CategoryName,
   createRequestId,
   ExtractNfceMeta,
@@ -19,6 +20,7 @@ import {
   Receipt,
   ReceiptDraft,
   ReceiptItem,
+  resolvePendingStatusFromErrorCode,
   sanitizeSefazUrl,
   ShoppingListItem,
   Store,
@@ -65,6 +67,7 @@ interface DataContextValue extends ReceiptSnapshot {
   confirmAndSaveDraft: (draft: ReceiptDraft, extractionMode: Receipt["extractionMode"]) => Promise<string>;
   retryPendingItem: (pendingId: string) => Promise<ExtractPayloadOutcome>;
   dismissPendingItem: (pendingId: string) => Promise<void>;
+  dismissAllPendingItems: () => Promise<void>;
   updateItemCategory: (itemId: string, category: CategoryName) => Promise<void>;
   toggleShoppingItem: (itemId: string) => Promise<void>;
   addShoppingItem: (input: { label: string; quantity: number; unit: UnitType }) => Promise<void>;
@@ -216,7 +219,8 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     ): Promise<ExtractPayloadOutcome> => {
       const requestId = createRequestId();
       const startedAt = Date.now();
-      const extractedKey = extractNfceFromQr(qrPayload);
+      const normalizedPayload = qrPayload.trim();
+      const extractedKey = extractNfceFromQr(normalizedPayload);
       const maskedKey = maskAccessKey(extractedKey?.accessKey);
       const uf = extractedKey?.parsedKey.uf ?? null;
 
@@ -233,6 +237,11 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           extractedKey.accessKey
         );
         if (existing) {
+          await repos.offlineQueueRepo.removeByMatch(
+            extractedKey.accessKey,
+            normalizedPayload
+          );
+          await refresh();
           telemetry.trackEvent({
             eventName: "nfce_extraction_completed",
             severity: "info",
@@ -256,6 +265,11 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
                   cached.draft.accessKey
                 );
                 if (existingAfter) {
+                  await repos.offlineQueueRepo.removeByMatch(
+                    cached.draft.accessKey,
+                    normalizedPayload
+                  );
+                  await refresh();
                   return { kind: "duplicate", receiptId: existingAfter.id };
                 }
               }
@@ -379,6 +393,11 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
             response.draft.accessKey
           );
           if (existingAfter) {
+            await repos.offlineQueueRepo.removeByMatch(
+              response.draft.accessKey,
+              normalizedPayload
+            );
+            await refresh();
             return { kind: "duplicate", receiptId: existingAfter.id };
           }
         }
@@ -406,14 +425,19 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           meta: { ...response.meta, requestId: effectiveRequestId },
         };
       } catch (err) {
+        const accessKey = extractedKey?.accessKey ?? null;
         if (
           err instanceof NfceGatewayError &&
           (err.code === "NETWORK_ERROR" || err.code === "SEFAZ_UNAVAILABLE")
         ) {
+          const existingPending = await repos.offlineQueueRepo.findMatch(
+            accessKey,
+            normalizedPayload
+          );
           const entry: PendingExtraction = {
-            id: `pend-${Date.now()}`,
-            qrPayload: qrPayload.trim(),
-            accessKey: extractedKey?.accessKey ?? null,
+            id: buildPendingExtractionId(accessKey, existingPending?.id),
+            qrPayload: normalizedPayload,
+            accessKey,
             status: "pending",
             lastError: err.message,
             capturedAt: new Date().toISOString(),
@@ -432,6 +456,20 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         }
         const errorCode =
           err instanceof NfceGatewayError ? err.code : "UNKNOWN_ERROR";
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        const existingPending = await repos.offlineQueueRepo.findMatch(
+          accessKey,
+          normalizedPayload
+        );
+        if (existingPending) {
+          await repos.offlineQueueRepo.updateStatus(
+            existingPending.id,
+            resolvePendingStatusFromErrorCode(errorCode),
+            errorMessage,
+            new Date().toISOString()
+          );
+          await refresh();
+        }
         const effectiveRequestId =
           err instanceof NfceGatewayError ? err.requestId ?? requestId : requestId;
         if (errorCode !== "CLIENT_CANCELLED") {
@@ -446,7 +484,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
             area: "nfce_extraction",
             requestId: effectiveRequestId,
             errorCode,
-            message: err instanceof Error ? err.message : String(err),
+            message: errorMessage,
             metadata: { uf, source, durationMs: Date.now() - startedAt },
           });
         }
@@ -527,6 +565,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       };
 
       await repos.receiptRepo.saveReceiptWithItems(store, receipt, receiptItems);
+      await repos.offlineQueueRepo.removeByMatch(receipt.accessKey);
       if (identity) {
         try {
           await cloudSync.syncReceipt(identity.userId, store, receipt, receiptItems);
@@ -552,6 +591,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       const outcome = await extractToDraft(item.qrPayload, "qrcode");
       if (outcome.kind !== "queued") {
         await repos.offlineQueueRepo.remove(pendingId);
+        await repos.offlineQueueRepo.removeByMatch(item.accessKey, item.qrPayload);
         await refresh();
       }
       return outcome;
@@ -561,11 +601,20 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
   const dismissPendingItem = useCallback(
     async (pendingId: string) => {
+      const item = pendingQueue.find((p) => p.id === pendingId);
       await repos.offlineQueueRepo.remove(pendingId);
+      if (item) {
+        await repos.offlineQueueRepo.removeByMatch(item.accessKey, item.qrPayload);
+      }
       await refresh();
     },
-    [refresh, repos]
+    [pendingQueue, refresh, repos]
   );
+
+  const dismissAllPendingItems = useCallback(async () => {
+    await repos.offlineQueueRepo.clear();
+    await refresh();
+  }, [refresh, repos]);
 
   const updateItemCategory = useCallback(
     async (itemId: string, category: CategoryName) => {
@@ -639,6 +688,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         confirmAndSaveDraft,
         retryPendingItem,
         dismissPendingItem,
+        dismissAllPendingItems,
         updateItemCategory,
         toggleShoppingItem,
         addShoppingItem,

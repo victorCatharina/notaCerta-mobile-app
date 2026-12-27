@@ -88,5 +88,6 @@ CREATE TABLE IF NOT EXISTS pending_cloud_sync (
 CREATE INDEX IF NOT EXISTS idx_receipts_access_key ON receipts(access_key);
 CREATE INDEX IF NOT EXISTS idx_items_receipt ON receipt_items(receipt_id);
 CREATE INDEX IF NOT EXISTS idx_items_canonical ON receipt_items(canonical_key);
+CREATE INDEX IF NOT EXISTS idx_pending_extractions_access_key ON pending_extractions(access_key);
 CREATE INDEX IF NOT EXISTS idx_pending_cloud_sync_updated ON pending_cloud_sync(updated_at);
 `;

@@ -2,6 +2,7 @@ import React, { useMemo } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -41,25 +42,84 @@ export default function HomeScreen() {
     canonicalProducts,
     pendingQueue,
     retryPendingItem,
+    dismissPendingItem,
+    dismissAllPendingItems,
   } = useAppData();
   const { setDraft } = useDraftReceipt();
 
   const summary = useMemo(
     () => calculateMonthlySummary(receipts, items),
-    [receipts, items]
+    [receipts, items],
   );
-  const categories = useMemo(
-    () => calculateCategoryBreakdown(items),
-    [items]
-  );
+  const categories = useMemo(() => calculateCategoryBreakdown(items), [items]);
   const topSaving = useMemo(
     () => findTopSavingOpportunity(items, receipts, stores, canonicalProducts),
-    [items, receipts, stores, canonicalProducts]
+    [items, receipts, stores, canonicalProducts],
   );
   const storeMap = useMemo(
     () => new Map(stores.map((s) => [s.id, s])),
-    [stores]
+    [stores],
   );
+
+  const handleDismissQueue = async () => {
+    if (pendingQueue.length === 0) return;
+    const first = pendingQueue[0];
+    if (!first) return;
+
+    if (Platform.OS === "web") {
+      const message =
+        pendingQueue.length === 1
+          ? "Ignorar esta nota pendente? Ela será removida da fila."
+          : `Ignorar todas as ${pendingQueue.length} notas pendentes? Elas serão removidas da fila.`;
+      if (window.confirm(message)) {
+        if (pendingQueue.length === 1) {
+          await dismissPendingItem(first.id);
+        } else {
+          await dismissAllPendingItems();
+        }
+      }
+      return;
+    }
+
+    if (pendingQueue.length === 1) {
+      Alert.alert(
+        "Ignorar nota pendente?",
+        "Esta nota será removida da fila e não será reprocessada.",
+        [
+          { text: "Cancelar", style: "cancel" },
+          {
+            text: "Ignorar",
+            style: "destructive",
+            onPress: () => {
+              void dismissPendingItem(first.id);
+            },
+          },
+        ],
+      );
+      return;
+    }
+
+    Alert.alert(
+      "Ignorar notas pendentes?",
+      `Você tem ${pendingQueue.length} notas na fila offline. O que deseja fazer?`,
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Ignorar próxima",
+          onPress: () => {
+            void dismissPendingItem(first.id);
+          },
+        },
+        {
+          text: "Ignorar todas",
+          style: "destructive",
+          onPress: () => {
+            void dismissAllPendingItems();
+          },
+        },
+      ],
+    );
+  };
 
   const handleProcessQueue = async () => {
     const first = pendingQueue[0];
@@ -72,12 +132,35 @@ export default function HomeScreen() {
       } else if (outcome.kind === "duplicate") {
         router.push(`/receipt/${outcome.receiptId}`);
       } else {
-        Alert.alert("Ainda offline", "Não foi possível conectar à SEFAZ agora.");
+        Alert.alert(
+          "Ainda offline",
+          "Não foi possível conectar à SEFAZ agora.",
+          [
+            { text: "Manter na fila", style: "cancel" },
+            {
+              text: "Ignorar nota",
+              style: "destructive",
+              onPress: () => {
+                void dismissPendingItem(outcome.pending.id);
+              },
+            },
+          ],
+        );
       }
     } catch (err) {
       Alert.alert(
         "Erro na fila offline",
-        err instanceof Error ? err.message : "Tente novamente."
+        err instanceof Error ? err.message : "Tente novamente.",
+        [
+          { text: "Manter na fila", style: "cancel" },
+          {
+            text: "Ignorar nota",
+            style: "destructive",
+            onPress: () => {
+              void dismissPendingItem(first.id);
+            },
+          },
+        ],
       );
     }
   };
@@ -94,7 +177,9 @@ export default function HomeScreen() {
     return (
       <SafeAreaView style={styles.loadingContainer}>
         <View style={styles.errorBox}>
-          <Text style={styles.errorTitle}>Não foi possível abrir os dados locais</Text>
+          <Text style={styles.errorTitle}>
+            Não foi possível abrir os dados locais
+          </Text>
           <Text style={styles.errorSub}>{initError}</Text>
           <Pressable onPress={() => void retryInit()} style={styles.retryBtn}>
             <Text style={styles.retryBtnText}>Tentar novamente</Text>
@@ -130,29 +215,26 @@ export default function HomeScreen() {
         <OfflineQueueBanner
           count={pendingQueue.length}
           onProcess={() => void handleProcessQueue()}
+          onDismiss={() => void handleDismissQueue()}
         />
 
         <View style={styles.heroCard}>
           <View style={styles.heroTop}>
             <Text style={styles.heroSubtitle}>Total acumulado</Text>
-            {identity && pendingSyncCount > 0 ? (
+            {identity && pendingSyncCount > 0 && (
               <Pressable
                 onPress={() => void retryPendingCloudSync()}
                 style={[styles.syncBadge, styles.syncBadgeWarn]}
               >
                 <Text style={styles.syncBadgeWarnText}>
-                  Sync pendente ({pendingSyncCount}) · Tocar
+                  Sincronização pendente ({pendingSyncCount}) · Tocar
                 </Text>
               </Pressable>
-            ) : (
-              <View style={styles.syncBadge}>
-                <Text style={styles.syncBadgeText}>
-                  {identity ? "Cloud Sync · Supabase" : "Modo Demo Local"}
-                </Text>
-              </View>
             )}
           </View>
-          <Text style={styles.heroTotal}>{formatCurrency(summary.totalAmount)}</Text>
+          <Text style={styles.heroTotal}>
+            {formatCurrency(summary.totalAmount)}
+          </Text>
           <View style={styles.heroMetricsRow}>
             <View style={styles.metricBox}>
               <Text style={styles.metricValue}>{summary.receiptCount}</Text>
@@ -163,7 +245,9 @@ export default function HomeScreen() {
               <Text style={styles.metricLabel}>itens</Text>
             </View>
             <View style={styles.metricBox}>
-              <Text style={styles.metricValue}>{formatCurrency(summary.averageTicket)}</Text>
+              <Text style={styles.metricValue}>
+                {formatCurrency(summary.averageTicket)}
+              </Text>
               <Text style={styles.metricLabel}>ticket médio</Text>
             </View>
           </View>
@@ -179,14 +263,16 @@ export default function HomeScreen() {
             </View>
             <View style={styles.insightContent}>
               <Text style={styles.insightTitle}>
-                Economize {topSaving.savingPercent.toFixed(1).replace(".", ",")}% comprando{" "}
-                {topSaving.displayName}
+                Economize {topSaving.savingPercent.toFixed(1).replace(".", ",")}
+                % comprando {topSaving.displayName}
               </Text>
               <Text style={styles.insightSub}>
                 {topSaving.offers[0]!.storeShortName}{" "}
-                {formatCurrency(topSaving.offers[0]!.unitPrice)}/{topSaving.unit.toLowerCase()} vs{" "}
+                {formatCurrency(topSaving.offers[0]!.unitPrice)}/
+                {topSaving.unit.toLowerCase()} vs{" "}
                 {topSaving.offers[1]!.storeShortName}{" "}
-                {formatCurrency(topSaving.offers[1]!.unitPrice)}/{topSaving.unit.toLowerCase()}
+                {formatCurrency(topSaving.offers[1]!.unitPrice)}/
+                {topSaving.unit.toLowerCase()}
               </Text>
             </View>
           </Pressable>
@@ -195,7 +281,9 @@ export default function HomeScreen() {
         <Card style={styles.sectionCard}>
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionTitle}>Gastos por Categoria</Text>
-            <Text style={styles.sectionTag}>{categories.length} categorias</Text>
+            <Text style={styles.sectionTag}>
+              {categories.length} categorias
+            </Text>
           </View>
           <View style={styles.catList}>
             {categories.map((cat) => {
@@ -205,10 +293,14 @@ export default function HomeScreen() {
                   <View style={styles.catRowTop}>
                     <Text style={styles.catName}>{cat.category}</Text>
                     <Text style={styles.catValue}>
-                      {formatCurrency(cat.totalAmount)} · {Math.round(cat.percentage)}%
+                      {formatCurrency(cat.totalAmount)} ·{" "}
+                      {Math.round(cat.percentage)}%
                     </Text>
                   </View>
-                  <ProgressBar percentage={cat.percentage} color={catPalette.color} />
+                  <ProgressBar
+                    percentage={cat.percentage}
+                    color={catPalette.color}
+                  />
                 </View>
               );
             })}
@@ -238,62 +330,186 @@ export default function HomeScreen() {
 
 const styles = StyleSheet.create({
   safeArea: { flex: 1, backgroundColor: tokens.colors.bg.canvas },
-  loadingContainer: { flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: tokens.colors.bg.canvas },
+  loadingContainer: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: tokens.colors.bg.canvas,
+  },
   container: { padding: 16, gap: 14, paddingBottom: 24 },
-  header: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
   brandRow: { flexDirection: "row", alignItems: "center", gap: 8 },
   headerRight: { flexDirection: "row", alignItems: "center", gap: 8 },
   logoBox: {
-    width: 30, height: 30, borderRadius: 8,
-    backgroundColor: tokens.colors.brand.primary, alignItems: "center", justifyContent: "center",
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    backgroundColor: tokens.colors.brand.primary,
+    alignItems: "center",
+    justifyContent: "center",
   },
-  brandTitle: { fontSize: 19, fontWeight: "800", color: tokens.colors.text.primary },
+  brandTitle: {
+    fontSize: 19,
+    fontWeight: "800",
+    color: tokens.colors.text.primary,
+  },
   periodPill: {
-    backgroundColor: tokens.colors.bg.surface, borderColor: tokens.colors.border.subtle,
-    borderWidth: 1, borderRadius: tokens.radius.full, paddingHorizontal: 12, paddingVertical: 5,
+    backgroundColor: tokens.colors.bg.surface,
+    borderColor: tokens.colors.border.subtle,
+    borderWidth: 1,
+    borderRadius: tokens.radius.full,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
   },
-  periodText: { fontSize: 11.5, fontWeight: "600", color: tokens.colors.text.primary },
+  periodText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    color: tokens.colors.text.primary,
+  },
   logoutBtn: {
-    width: 32, height: 32, borderRadius: 16, backgroundColor: tokens.colors.bg.surface,
-    borderColor: tokens.colors.border.subtle, borderWidth: 1, alignItems: "center", justifyContent: "center",
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: tokens.colors.bg.surface,
+    borderColor: tokens.colors.border.subtle,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
-  heroCard: { backgroundColor: tokens.colors.brand.dark, borderRadius: 20, padding: 16, gap: 10 },
-  heroTop: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  heroSubtitle: { fontSize: 12, fontWeight: "500", color: tokens.colors.brand.mintMuted },
-  syncBadge: { backgroundColor: tokens.colors.brand.primary, borderRadius: tokens.radius.full, paddingHorizontal: 9, paddingVertical: 3 },
-  syncBadgeText: { fontSize: 10, fontWeight: "700", color: tokens.colors.semantic.successSoft },
+  heroCard: {
+    backgroundColor: tokens.colors.brand.dark,
+    borderRadius: 20,
+    padding: 16,
+    gap: 10,
+  },
+  heroTop: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  heroSubtitle: {
+    fontSize: 12,
+    fontWeight: "500",
+    color: tokens.colors.brand.mintMuted,
+  },
+  syncBadge: {
+    backgroundColor: tokens.colors.brand.primary,
+    borderRadius: tokens.radius.full,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+  },
+  syncBadgeText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: tokens.colors.semantic.successSoft,
+  },
   syncBadgeWarn: { backgroundColor: tokens.colors.semantic.warningSoft },
   syncBadgeWarnText: { fontSize: 10, fontWeight: "700", color: "#92400E" },
   errorBox: { padding: 24, alignItems: "center", gap: 10, maxWidth: 320 },
-  errorTitle: { fontSize: 17, fontWeight: "800", color: tokens.colors.text.primary, textAlign: "center" },
-  errorSub: { fontSize: 12.5, color: tokens.colors.text.secondary, textAlign: "center" },
-  retryBtn: { marginTop: 6, backgroundColor: tokens.colors.brand.primary, borderRadius: 12, paddingHorizontal: 18, paddingVertical: 10 },
+  errorTitle: {
+    fontSize: 17,
+    fontWeight: "800",
+    color: tokens.colors.text.primary,
+    textAlign: "center",
+  },
+  errorSub: {
+    fontSize: 12.5,
+    color: tokens.colors.text.secondary,
+    textAlign: "center",
+  },
+  retryBtn: {
+    marginTop: 6,
+    backgroundColor: tokens.colors.brand.primary,
+    borderRadius: 12,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+  },
   retryBtnText: { color: "#FFFFFF", fontSize: 13.5, fontWeight: "700" },
   heroTotal: { fontSize: 30, fontWeight: "800", color: "#FFFFFF" },
   heroMetricsRow: { flexDirection: "row", gap: 8 },
-  metricBox: { flex: 1, backgroundColor: tokens.colors.brand.tint, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 7 },
+  metricBox: {
+    flex: 1,
+    backgroundColor: tokens.colors.brand.tint,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
   metricValue: { fontSize: 13, fontWeight: "700", color: "#FFFFFF" },
-  metricLabel: { fontSize: 10, fontWeight: "500", color: tokens.colors.brand.mintMuted },
+  metricLabel: {
+    fontSize: 10,
+    fontWeight: "500",
+    color: tokens.colors.brand.mintMuted,
+  },
   insightCard: {
-    backgroundColor: tokens.colors.brand.soft, borderColor: tokens.colors.brand.border,
-    borderWidth: 1, borderRadius: 14, padding: 12, flexDirection: "row", alignItems: "center", gap: 10,
+    backgroundColor: tokens.colors.brand.soft,
+    borderColor: tokens.colors.brand.border,
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
   },
   insightIconBox: {
-    width: 36, height: 36, borderRadius: 10, backgroundColor: tokens.colors.bg.surface,
-    alignItems: "center", justifyContent: "center",
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: tokens.colors.bg.surface,
+    alignItems: "center",
+    justifyContent: "center",
   },
   insightContent: { flex: 1, gap: 2 },
-  insightTitle: { fontSize: 13, fontWeight: "700", color: tokens.colors.brand.dark },
-  insightSub: { fontSize: 11.5, fontWeight: "500", color: tokens.colors.text.secondary },
+  insightTitle: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: tokens.colors.brand.dark,
+  },
+  insightSub: {
+    fontSize: 11.5,
+    fontWeight: "500",
+    color: tokens.colors.text.secondary,
+  },
   sectionCard: { gap: 12 },
-  sectionHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  sectionTitle: { fontSize: 15, fontWeight: "700", color: tokens.colors.text.primary },
-  sectionTag: { fontSize: 11.5, fontWeight: "600", color: tokens.colors.brand.primary },
-  seeAllLink: { fontSize: 12, fontWeight: "700", color: tokens.colors.brand.primary },
+  sectionHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  sectionTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: tokens.colors.text.primary,
+  },
+  sectionTag: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    color: tokens.colors.brand.primary,
+  },
+  seeAllLink: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: tokens.colors.brand.primary,
+  },
   catList: { gap: 10 },
   catRow: { gap: 4 },
-  catRowTop: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  catName: { fontSize: 12, fontWeight: "600", color: tokens.colors.text.primary },
-  catValue: { fontSize: 11.5, fontWeight: "600", color: tokens.colors.text.secondary },
+  catRowTop: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  catName: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: tokens.colors.text.primary,
+  },
+  catValue: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    color: tokens.colors.text.secondary,
+  },
   receiptsList: { gap: 8 },
 });
