@@ -4,7 +4,13 @@ import { SefazHttpFetcher } from "../adapters/sefazHttpFetcher.ts";
 import { SefazParserRegistry, SefazSpHtmlParser } from "../adapters/sefazSpHtmlParser.ts";
 import { ExtractNfceUseCase } from "../application/extractNfceUseCase.ts";
 import { IAiEnricher, ICacheRepository, ISefazFetcher, UsageLogInput } from "../domain/ports.ts";
-import { CatalogEntry, ExtractionMode, NfceDomainError, ReceiptDraftDTO } from "../domain/types.ts";
+import {
+  CatalogCandidate,
+  CatalogEntry,
+  ExtractionMode,
+  NfceDomainError,
+  ReceiptDraftDTO,
+} from "../domain/types.ts";
 
 const SAMPLE_KEY = "35261101707818000616656020000377201602079847";
 const SAMPLE_QR = `https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaQRCode.aspx?p=${SAMPLE_KEY}|2|1|1|HASH`;
@@ -37,17 +43,23 @@ const SAMPLE_SEFAZ_HTML = `
 </body></html>
 `;
 
-function createMockCacheRepo(options?: { failUsageLog?: boolean }): ICacheRepository & {
+function createMockCacheRepo(options?: {
+  failUsageLog?: boolean;
+  candidates?: CatalogCandidate[];
+}): ICacheRepository & {
   receipts: Map<string, { draft: ReceiptDraftDTO; extractionMode: ExtractionMode }>;
   catalog: Map<string, CatalogEntry>;
+  gtinCatalog: Map<string, CatalogEntry>;
   usageLogs: UsageLogInput[];
 } {
   const receipts = new Map<string, { draft: ReceiptDraftDTO; extractionMode: ExtractionMode }>();
   const catalog = new Map<string, CatalogEntry>();
+  const gtinCatalog = new Map<string, CatalogEntry>();
   const usageLogs: UsageLogInput[] = [];
   return {
     receipts,
     catalog,
+    gtinCatalog,
     usageLogs,
     async getReceiptByAccessKey(key) {
       return receipts.get(key) ?? null;
@@ -63,8 +75,22 @@ function createMockCacheRepo(options?: { failUsageLog?: boolean }): ICacheReposi
       }
       return out;
     },
+    async getCatalogEntriesByGtin(gtins) {
+      const out = new Map<string, CatalogEntry>();
+      for (const g of gtins) {
+        const hit = gtinCatalog.get(g);
+        if (hit) out.set(g, hit);
+      }
+      return out;
+    },
+    async findCatalogCandidates() {
+      return options?.candidates ?? [];
+    },
     async upsertCatalogEntries(entries) {
-      for (const e of entries) catalog.set(e.normalizedRawName, e);
+      for (const e of entries) {
+        catalog.set(e.normalizedRawName, e);
+        if (e.gtinEan) gtinCatalog.set(e.gtinEan, e);
+      }
     },
     async logAiUsage(input) {
       if (options?.failUsageLog) {
@@ -635,4 +661,212 @@ test("SefazHttpFetcher fails fast with SEFAZ_BLOCKED on HTTP 403 and 429 without
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("SefazSpHtmlParser extracts valid GTIN-13, ignores SKU/scale barcode, extracts storeAddress and lineDiscount", () => {
+  const richHtml = `
+<html><body>
+  <div class="txtCenter">
+    <div class="txtTopo">SUPERMERCADO EXEMPLO LTDA</div>
+    <div class="text">CNPJ: 01.707.818/0006-16</div>
+    <div class="text">RUA DAS FLORES, 123, CENTRO, CAMPINAS, SP</div>
+  </div>
+  <div>Emissão: 14/11/2026 21:34:00</div>
+  <div class="chave">${SAMPLE_KEY}</div>
+  <table id="tabResult">
+    <tr>
+      <td><span class="txtTit">Leite Longa Vida Piracanjuba Integral 1L</span>
+          <span class="RCod">(Código: 7891000100103)</span>
+          <span class="Rqtd">Qtde.: 2</span>
+          <span class="RUN">UN: UN</span>
+          <span class="RvlUnit">Vl. Unit.: 5,69</span>
+          <span class="RvlDesc">Desconto: 0,40</span></td>
+      <td><span class="valor">11,38</span></td>
+    </tr>
+    <tr>
+      <td><span class="txtTit">Pao Frances KG</span>
+          <span class="RCod">(Código: 00412)</span>
+          <span class="Rqtd">Qtde.: 0,300</span>
+          <span class="RUN">UN: KG</span>
+          <span class="RvlUnit">Vl. Unit.: 17,50</span></td>
+      <td><span class="valor">5,25</span></td>
+    </tr>
+    <tr>
+      <td><span class="txtTit">Carne Bovina KG</span>
+          <span class="RCod">(Código: 2012345008977)</span>
+          <span class="Rqtd">Qtde.: 0,500</span>
+          <span class="RUN">UN: KG</span>
+          <span class="RvlUnit">Vl. Unit.: 49,90</span></td>
+      <td><span class="valor">24,95</span></td>
+    </tr>
+  </table>
+  <div id="totalNota">
+    <div id="linhaTotal"><label>Valor a pagar R$:</label><span class="totalNumb">41,18</span></div>
+  </div>
+</body></html>
+`;
+
+  const parser = new SefazSpHtmlParser();
+  const parsed = parser.parse(richHtml, SAMPLE_KEY);
+  assert.ok(parsed);
+  assert.equal(parsed.storeAddress?.raw, "RUA DAS FLORES, 123, CENTRO, CAMPINAS, SP");
+  assert.equal(parsed.storeAddress?.city, "CAMPINAS");
+  assert.equal(parsed.storeAddress?.uf, "SP");
+  assert.equal(parsed.storeAddress?.neighborhood, "CENTRO");
+  assert.equal(parsed.items.length, 3);
+  assert.equal(parsed.items[0]?.gtinEan, "7891000100103");
+  assert.equal(parsed.items[0]?.lineDiscount, 0.4);
+  assert.equal(parsed.items[1]?.gtinEan, null);
+  assert.equal(parsed.items[1]?.lineDiscount, 0);
+  assert.equal(parsed.items[2]?.gtinEan, null);
+});
+
+test("Tier 2 Step 1: exact GTIN hit resolves unseen raw name with 0 Gemini calls", async () => {
+  const gtinHtml = `
+<html><body>
+  <div class="txtTopo">OUTRO MERCADO LTDA</div>
+  <div>CNPJ: 43.259.548/0004-06</div>
+  <div>Emissão: 15/11/2026 16:07:18</div>
+  <div class="chave">${SAMPLE_KEY}</div>
+  <table id="tabResult">
+    <tr>
+      <td><span class="txtTit">LT LV PIRAC INT 1L PROMO</span>
+          <span class="RCod">(Código: 7891000100103)</span>
+          <span class="Rqtd">Qtde.: 1</span>
+          <span class="RUN">UN: UN</span>
+          <span class="RvlUnit">Vl. Unit.: 5,49</span></td>
+      <td><span class="valor">5,49</span></td>
+    </tr>
+  </table>
+  <div id="totalNota">
+    <div id="linhaTotal"><label>Valor a pagar R$:</label><span class="totalNumb">5,49</span></div>
+  </div>
+</body></html>
+`;
+
+  const cache = createMockCacheRepo();
+  cache.gtinCatalog.set("7891000100103", {
+    normalizedRawName: "leite longa vida piracanjuba integral 1l",
+    cleanName: "Leite Longa Vida Piracanjuba Integral 1L",
+    canonicalKey: "leite-longa-vida-1l",
+    canonicalDisplayName: "Leite Longa Vida 1L",
+    variantKey: "leite-longa-vida-piracanjuba-integral-1l",
+    variantDisplayName: "Leite Longa Vida Piracanjuba Integral 1L",
+    brand: "Piracanjuba",
+    packSize: 1,
+    packUnit: "L",
+    gtinEan: "7891000100103",
+    category: "Mercado (Mercearia)",
+  });
+
+  let aiCalls = 0;
+  const uc = new ExtractNfceUseCase(
+    { async fetchHtml() { return gtinHtml; } },
+    new SefazParserRegistry().register(new SefazSpHtmlParser()),
+    {
+      async enrichItemNamesBatch() {
+        aiCalls++;
+        return { items: [], inputTokens: 0, outputTokens: 0 };
+      },
+      async extractFromCleanTextFallback() {
+        aiCalls++;
+        throw new Error("Should not run");
+      },
+    },
+    cache
+  );
+
+  const res = await uc.execute({ qrPayload: SAMPLE_QR, userId: "u1" });
+  assert.equal(aiCalls, 0);
+  assert.equal(res.meta.extractionMode, "deterministic_cached");
+  assert.equal(res.meta.gtinCacheHits, 1);
+  assert.equal(res.meta.aiItemsEnriched, 0);
+  assert.equal(res.draft.items[0]?.canonicalKey, "leite-longa-vida-1l");
+  assert.equal(
+    res.draft.items[0]?.variantKey,
+    "leite-longa-vida-piracanjuba-integral-1l"
+  );
+  assert.equal(res.draft.items[0]?.brand, "Piracanjuba");
+  assert.equal(res.draft.items[0]?.gtinEan, "7891000100103");
+});
+
+test("Tier 3 Step 3: sends pg_trgm candidates to Gemini and persists 2-level metadata with GTIN", async () => {
+  const unseenGtinHtml = `
+<html><body>
+  <div class="txtTopo">SUPERMERCADO TESTE LTDA</div>
+  <div>CNPJ: 43.259.548/0004-06</div>
+  <div>Emissão: 16/11/2026 10:00:00</div>
+  <div class="chave">${SAMPLE_KEY}</div>
+  <table id="tabResult">
+    <tr>
+      <td><span class="txtTit">LEITE UHT PIRACANJUBA INT 1L</span>
+          <span class="RCod">(Código: 7894900011517)</span>
+          <span class="Rqtd">Qtde.: 1</span>
+          <span class="RUN">UN: UN</span>
+          <span class="RvlUnit">Vl. Unit.: 5,29</span></td>
+      <td><span class="valor">5,29</span></td>
+    </tr>
+  </table>
+  <div id="totalNota">
+    <div id="linhaTotal"><label>Valor a pagar R$:</label><span class="totalNumb">5,29</span></div>
+  </div>
+</body></html>
+`;
+
+  const candidates: CatalogCandidate[] = [
+    {
+      entityType: "canonical",
+      canonicalKey: "leite-longa-vida-1l",
+      canonicalDisplayName: "Leite Longa Vida 1L",
+      category: "Mercado (Mercearia)",
+      similarityScore: 0.62,
+    },
+  ];
+  const cache = createMockCacheRepo({ candidates });
+
+  let receivedCandidates: CatalogCandidate[] = [];
+  const uc = new ExtractNfceUseCase(
+    { async fetchHtml() { return unseenGtinHtml; } },
+    new SefazParserRegistry().register(new SefazSpHtmlParser()),
+    {
+      async enrichItemNamesBatch(_store, uniqueItems, cand) {
+        receivedCandidates = cand ?? [];
+        return {
+          items: uniqueItems.map((u) => ({
+            normalizedRawName: u.normalizedRawName,
+            cleanName: "Leite UHT Piracanjuba Integral 1L",
+            canonicalKey: "leite-longa-vida-1l",
+            canonicalDisplayName: "Leite Longa Vida 1L",
+            variantKey: "leite-uht-piracanjuba-integral-1l",
+            variantDisplayName: "Leite UHT Piracanjuba Integral 1L",
+            brand: "Piracanjuba",
+            packSize: 1,
+            packUnit: "L",
+            category: "Mercado (Mercearia)",
+          })),
+          inputTokens: 90,
+          outputTokens: 40,
+          model: "gemini-3.5-flash-lite",
+        };
+      },
+      async extractFromCleanTextFallback() {
+        throw new Error("Should not run");
+      },
+    },
+    cache
+  );
+
+  const res = await uc.execute({ qrPayload: SAMPLE_QR, userId: "u1" });
+  assert.equal(receivedCandidates.length, 1);
+  assert.equal(receivedCandidates[0]?.canonicalKey, "leite-longa-vida-1l");
+  assert.equal(res.meta.trgmCandidatesUsed, 1);
+  assert.equal(res.meta.gtinCacheHits, 0);
+  assert.equal(res.draft.items[0]?.canonicalKey, "leite-longa-vida-1l");
+  assert.equal(res.draft.items[0]?.variantKey, "leite-uht-piracanjuba-integral-1l");
+  assert.equal(res.draft.items[0]?.brand, "Piracanjuba");
+  assert.equal(res.draft.items[0]?.packSize, 1);
+  assert.equal(res.draft.items[0]?.packUnit, "L");
+  assert.equal(res.draft.items[0]?.gtinEan, "7894900011517");
+  assert.ok(cache.gtinCatalog.has("7894900011517"));
+  assert.equal(cache.usageLogs[0]?.trgmCandidatesUsed, 1);
 });

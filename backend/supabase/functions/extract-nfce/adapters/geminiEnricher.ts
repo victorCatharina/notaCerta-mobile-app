@@ -4,6 +4,7 @@ import { NOOP_LOGGER } from "../infrastructure/logger.ts";
 import {
   AiBatchResult,
   AiFallbackResult,
+  CatalogCandidate,
   CATEGORIES,
   CatalogEntry,
   coerceCategory,
@@ -26,6 +27,11 @@ const BATCH_ENRICH_SCHEMA = {
           cleanName: { type: "string" },
           canonicalKey: { type: "string" },
           canonicalDisplayName: { type: "string" },
+          variantKey: { type: "string" },
+          variantDisplayName: { type: "string" },
+          brand: { type: "string" },
+          packSize: { type: "number" },
+          packUnit: { type: "string", enum: ["UN", "KG", "G", "L", "ML", "PCT", "CX", "DZ"] },
           category: { type: "string", enum: [...CATEGORIES] },
         },
         required: ["i", "cleanName", "canonicalKey", "canonicalDisplayName", "category"],
@@ -100,7 +106,8 @@ export class GeminiEnricher implements IAiEnricher {
 
   async enrichItemNamesBatch(
     storeName: string,
-    uniqueItems: Array<{ normalizedRawName: string; rawName: string }>
+    uniqueItems: Array<{ normalizedRawName: string; rawName: string }>,
+    candidates: CatalogCandidate[] = []
   ): Promise<AiBatchResult> {
     if (uniqueItems.length === 0) {
       return { items: [], inputTokens: 0, outputTokens: 0, model: this.model };
@@ -111,13 +118,33 @@ export class GeminiEnricher implements IAiEnricher {
       raw: it.rawName,
     }));
 
+    const candidatesBlock =
+      candidates.length > 0
+        ? `Candidatos já existentes no catálogo (PRIORIZE reutilizar exatamente canonicalKey e variantKey quando o produto for equivalente):\n${JSON.stringify(
+            candidates.map((c) => ({
+              entityType: c.entityType,
+              canonicalKey: c.canonicalKey,
+              canonicalDisplayName: c.canonicalDisplayName,
+              ...(c.variantKey ? { variantKey: c.variantKey } : {}),
+              ...(c.variantDisplayName ? { variantDisplayName: c.variantDisplayName } : {}),
+              category: c.category,
+            }))
+          )}\n`
+        : "";
+
     const prompt =
       `Estabelecimento: "${storeName}".\n` +
-      `Para cada item da lista JSON abaixo (vinda de cupom fiscal brasileiro), retorne:\n` +
+      `Para cada item da lista JSON abaixo (vinda de cupom fiscal brasileiro), retorne normalização em 2 níveis:\n` +
       `- cleanName: nome legível em português expandindo abreviações óbvias.\n` +
-      `- canonicalKey: slug kebab-case genérico para comparar preços do mesmo produto entre mercados (ex: "cebola", "leite-longa-vida-1l", "peito-frango-fatiado", "detergente-ype-500ml").\n` +
-      `- canonicalDisplayName: nome curto e claro do produto canônico (ex: "Cebola", "Leite Longa Vida 1L").\n` +
+      `- canonicalKey: slug kebab-case do PRODUTO BASE genérico (sem marca) para comparar equivalentes entre mercados (ex: "cebola", "leite-longa-vida-1l", "detergente-500ml", "peito-frango-fatiado").\n` +
+      `- canonicalDisplayName: nome curto e claro do produto base (ex: "Cebola", "Leite Longa Vida 1L", "Detergente Líquido 500ml").\n` +
+      `- variantKey (opcional): slug kebab-case da VARIANTE/MARCA/embalagem quando houver marca (ex: "leite-longa-vida-piracanjuba-integral-1l", "detergente-ype-neutro-500ml"). Omita para itens a granel/hortifruti sem marca.\n` +
+      `- variantDisplayName (opcional): nome legível da variante com marca/embalagem.\n` +
+      `- brand (opcional): marca do produto quando identificável.\n` +
+      `- packSize (opcional): tamanho numérico da embalagem (ex: 1, 500, 200).\n` +
+      `- packUnit (opcional): uma das unidades UN, KG, G, L, ML, PCT, CX, DZ.\n` +
       `- category: uma das 12 categorias permitidas pelo schema.\n` +
+      candidatesBlock +
       `Itens:\n${JSON.stringify(compactList)}`;
 
     const interaction = await this.ai.interactions.create({
@@ -147,6 +174,11 @@ export class GeminiEnricher implements IAiEnricher {
         cleanName: string;
         canonicalKey: string;
         canonicalDisplayName: string;
+        variantKey?: string;
+        variantDisplayName?: string;
+        brand?: string;
+        packSize?: number;
+        packUnit?: string;
         category: string;
       }>;
     };
@@ -169,6 +201,13 @@ export class GeminiEnricher implements IAiEnricher {
     for (const row of parsed.items ?? []) {
       const source = uniqueItems[row.i];
       if (!source) continue;
+      const variantKey = row.variantKey
+        ? normalizeProductName(row.variantKey).replace(/\s+/g, "-") || null
+        : null;
+      const packSizeNum = Number(row.packSize);
+      const packSize =
+        Number.isFinite(packSizeNum) && packSizeNum > 0 ? packSizeNum : null;
+      const packUnit = row.packUnit ? normalizeUnit(row.packUnit) : null;
       byIndex.set(row.i, {
         normalizedRawName: source.normalizedRawName,
         cleanName: row.cleanName?.trim() || source.rawName,
@@ -177,6 +216,14 @@ export class GeminiEnricher implements IAiEnricher {
           source.normalizedRawName.replace(/\s+/g, "-"),
         canonicalDisplayName:
           row.canonicalDisplayName?.trim() || row.cleanName?.trim() || source.rawName,
+        variantKey,
+        variantDisplayName:
+          variantKey && (row.variantDisplayName?.trim() || row.cleanName?.trim())
+            ? row.variantDisplayName?.trim() || row.cleanName?.trim()
+            : null,
+        brand: row.brand?.trim() || null,
+        packSize,
+        packUnit,
         category: coerceCategory(row.category),
       });
     }

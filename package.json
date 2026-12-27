@@ -9,7 +9,7 @@
   "scripts": {
     "typecheck": "npm --workspace=@notacerta/shared run typecheck && npm --workspace=@notacerta/mobile run typecheck",
     "test:shared": "npm --workspace=@notacerta/shared run test",
-    "test:backend": "npx tsx --test backend/supabase/functions/extract-nfce/__tests__/*.test.ts",
+    "test:backend": "npx tsx --test backend/supabase/functions/extract-nfce/__tests__/extractNfceUseCase.test.ts backend/supabase/functions/ingest-community-prices/__tests__/ingestCommunityPricesUseCase.test.ts backend/supabase/functions/report-community-price/__tests__/reportCommunityPriceUseCase.test.ts backend/supabase/__tests__/securityAndPrivacyAudit.test.ts",
     "test": "npm run test:shared && npm run test:backend",
     "start": "npm --workspace=@notacerta/mobile run start",
     "mobile:start": "npm --workspace=@notacerta/mobile run start"

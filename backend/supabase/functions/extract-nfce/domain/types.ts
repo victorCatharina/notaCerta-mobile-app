@@ -169,6 +169,54 @@ export function extractQrTarget(qrPayload: string): {
   };
 }
 
+const VALID_GTIN_LENGTHS = new Set([8, 13, 14]);
+
+export function normalizeGtin(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const digits = String(raw).replace(/\D/g, "");
+  if (!VALID_GTIN_LENGTHS.has(digits.length)) return null;
+  if (/^0+$/.test(digits)) return null;
+  if (/^2\d{12}$/.test(digits)) return null;
+
+  const checkDigit = Number(digits[digits.length - 1]);
+  let sum = 0;
+  let weight = 3;
+  for (let i = digits.length - 2; i >= 0; i--) {
+    sum += Number(digits[i]) * weight;
+    weight = weight === 3 ? 1 : 3;
+  }
+  const expectedCheck = (10 - (sum % 10)) % 10;
+  if (checkDigit !== expectedCheck) return null;
+
+  return digits;
+}
+
+export function isValidGtin(raw: string | null | undefined): boolean {
+  return normalizeGtin(raw) !== null;
+}
+
+export interface StoreAddressDTO {
+  raw: string;
+  street?: string | null;
+  neighborhood?: string | null;
+  city?: string | null;
+  uf?: string | null;
+  postalCode?: string | null;
+}
+
+export interface CatalogCandidate {
+  entityType: "canonical" | "variant";
+  canonicalKey: string;
+  canonicalDisplayName: string;
+  variantKey?: string | null;
+  variantDisplayName?: string | null;
+  category: CategoryName;
+  brand?: string | null;
+  packSize?: number | null;
+  packUnit?: UnitType | null;
+  similarityScore?: number;
+}
+
 export interface RawParsedItem {
   rawName: string;
   quantity: number;
@@ -176,6 +224,8 @@ export interface RawParsedItem {
   unitPrice: number;
   totalPrice: number;
   lineIndex: number;
+  gtinEan?: string | null;
+  lineDiscount?: number;
 }
 
 export interface ParsedHtmlReceipt {
@@ -183,6 +233,7 @@ export interface ParsedHtmlReceipt {
   ufCode: string;
   storeName: string;
   cnpj: string;
+  storeAddress?: StoreAddressDTO | null;
   purchasedAt: string;
   subtotalAmount: number;
   discountAmount: number;
@@ -195,6 +246,12 @@ export interface CatalogEntry {
   cleanName: string;
   canonicalKey: string;
   canonicalDisplayName: string;
+  variantKey?: string | null;
+  variantDisplayName?: string | null;
+  brand?: string | null;
+  packSize?: number | null;
+  packUnit?: UnitType | null;
+  gtinEan?: string | null;
   category: CategoryName;
 }
 
@@ -204,6 +261,13 @@ export interface DraftItemDTO {
   normalizedName: string;
   canonicalKey: string;
   canonicalDisplayName: string;
+  variantKey?: string | null;
+  variantDisplayName?: string | null;
+  brand?: string | null;
+  packSize?: number | null;
+  packUnit?: UnitType | null;
+  gtinEan?: string | null;
+  lineDiscount?: number;
   category: CategoryName;
   quantity: number;
   unit: UnitType;
@@ -217,6 +281,7 @@ export interface ReceiptDraftDTO {
   uf: string;
   storeName: string;
   cnpj: string;
+  storeAddress?: StoreAddressDTO | null;
   purchasedAt: string;
   subtotalAmount: number;
   discountAmount: number;
@@ -231,6 +296,8 @@ export interface ExtractNfceResponse {
     extractionMode: ExtractionMode;
     aiItemsEnriched: number;
     catalogCacheHits: number;
+    gtinCacheHits?: number;
+    trgmCandidatesUsed?: number;
     estimatedTokens: number;
     hasTotalMismatch: boolean;
     requestId?: string;

@@ -1,6 +1,7 @@
 import {
   AiBatchResult,
   AiFallbackResult,
+  CatalogCandidate,
   CatalogEntry,
   ExtractionMode,
   ParsedHtmlReceipt,
@@ -23,7 +24,8 @@ export interface IHtmlParserRegistry {
 export interface IAiEnricher {
   enrichItemNamesBatch(
     storeName: string,
-    uniqueItems: Array<{ normalizedRawName: string; rawName: string }>
+    uniqueItems: Array<{ normalizedRawName: string; rawName: string }>,
+    candidates?: CatalogCandidate[]
   ): Promise<AiBatchResult>;
   extractFromCleanTextFallback(
     html: string,
@@ -51,6 +53,8 @@ export interface UsageLogInput {
   extractionMode: ExtractionMode;
   totalItems: number;
   catalogCacheHits: number;
+  gtinCacheHits?: number;
+  trgmCandidatesUsed?: number;
   aiItemsSent: number;
   inputTokens: number;
   outputTokens: number;
@@ -78,6 +82,13 @@ export interface ICacheRepository {
   getCatalogEntries(
     normalizedNames: string[]
   ): Promise<Map<string, CatalogEntry>>;
+  getCatalogEntriesByGtin?(
+    gtins: string[]
+  ): Promise<Map<string, CatalogEntry>>;
+  findCatalogCandidates?(
+    normalizedNames: string[],
+    limit?: number
+  ): Promise<CatalogCandidate[]>;
   upsertCatalogEntries(entries: CatalogEntry[]): Promise<void>;
   logAiUsage(input: UsageLogInput): Promise<void>;
 }

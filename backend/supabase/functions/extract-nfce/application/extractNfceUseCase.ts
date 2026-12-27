@@ -176,42 +176,110 @@ export class ExtractNfceUseCase {
 
       let draft: ReceiptDraftDTO;
       let catalogCacheHits = 0;
+      let gtinCacheHits = 0;
+      let trgmCandidatesUsed = 0;
       let aiItemsEnriched = 0;
       let inputTokens = 0;
       let outputTokens = 0;
       let modelUsed: string | null = null;
 
       if (parsedHtml && parsedHtml.items.length > 0) {
-        // Tier 2: Lookup semantic product catalog cache by normalized raw name
-        const uniqueNormalizedMap = new Map<string, string>();
+        // Tier 2: Hybrid catalog lookup — Step 1: exact GTIN, Step 2: normalized_raw_name
+        const uniqueNormalizedMap = new Map<
+          string,
+          { rawName: string; gtinEan: string | null }
+        >();
         for (const item of parsedHtml.items) {
           const norm = normalizeProductName(item.rawName);
-          if (!uniqueNormalizedMap.has(norm)) {
-            uniqueNormalizedMap.set(norm, item.rawName);
+          const existing = uniqueNormalizedMap.get(norm);
+          if (!existing) {
+            uniqueNormalizedMap.set(norm, {
+              rawName: item.rawName,
+              gtinEan: item.gtinEan ?? null,
+            });
+          } else if (!existing.gtinEan && item.gtinEan) {
+            existing.gtinEan = item.gtinEan;
           }
         }
 
         const catalogStart = Date.now();
-        const cachedCatalog = await this.cacheRepo.getCatalogEntries(
-          Array.from(uniqueNormalizedMap.keys()),
-        );
-        stageTimings.catalogLookupMs = Date.now() - catalogStart;
+        const resolvedCatalog = new Map<string, CatalogEntry>();
 
-        const unseen: Array<{ normalizedRawName: string; rawName: string }> = [];
-        for (const [norm, raw] of uniqueNormalizedMap.entries()) {
-          if (!cachedCatalog.has(norm)) {
-            unseen.push({ normalizedRawName: norm, rawName: raw });
+        const gtinsToLookup = Array.from(
+          new Set(
+            Array.from(uniqueNormalizedMap.values())
+              .map((v) => v.gtinEan)
+              .filter((g): g is string => Boolean(g))
+          )
+        );
+        const gtinEntries =
+          gtinsToLookup.length > 0 && this.cacheRepo.getCatalogEntriesByGtin
+            ? await this.cacheRepo.getCatalogEntriesByGtin(gtinsToLookup)
+            : new Map<string, CatalogEntry>();
+
+        const remainingForNameLookup: string[] = [];
+        for (const [norm, info] of uniqueNormalizedMap.entries()) {
+          const gtinHit = info.gtinEan ? gtinEntries.get(info.gtinEan) : undefined;
+          if (gtinHit) {
+            resolvedCatalog.set(norm, {
+              ...gtinHit,
+              normalizedRawName: norm,
+              gtinEan: info.gtinEan,
+            });
+            gtinCacheHits += 1;
+          } else {
+            remainingForNameLookup.push(norm);
           }
         }
 
-        catalogCacheHits = uniqueNormalizedMap.size - unseen.length;
+        const cachedCatalog =
+          remainingForNameLookup.length > 0
+            ? await this.cacheRepo.getCatalogEntries(remainingForNameLookup)
+            : new Map<string, CatalogEntry>();
+        stageTimings.catalogLookupMs = Date.now() - catalogStart;
 
-        // Tier 3: Enrich ONLY unseen unique items in a single compact batch call
+        const unseen: Array<{
+          normalizedRawName: string;
+          rawName: string;
+          gtinEan: string | null;
+        }> = [];
+        for (const norm of remainingForNameLookup) {
+          const hit = cachedCatalog.get(norm);
+          if (hit) {
+            const itemGtin = uniqueNormalizedMap.get(norm)?.gtinEan ?? null;
+            resolvedCatalog.set(norm, {
+              ...hit,
+              gtinEan: hit.gtinEan ?? itemGtin,
+            });
+            catalogCacheHits += 1;
+          } else {
+            const info = uniqueNormalizedMap.get(norm)!;
+            unseen.push({
+              normalizedRawName: norm,
+              rawName: info.rawName,
+              gtinEan: info.gtinEan,
+            });
+          }
+        }
+
+        // Tier 3: Enrich ONLY unseen unique items using pg_trgm candidates in a single batch call
         if (unseen.length > 0) {
+          const candidates = this.cacheRepo.findCatalogCandidates
+            ? await this.cacheRepo.findCatalogCandidates(
+                unseen.map((u) => u.normalizedRawName),
+                8
+              )
+            : [];
+          trgmCandidatesUsed = candidates.length;
+
           const aiStart = Date.now();
           const batchResult = await this.aiEnricher.enrichItemNamesBatch(
             parsedHtml.storeName,
-            unseen,
+            unseen.map((u) => ({
+              normalizedRawName: u.normalizedRawName,
+              rawName: u.rawName,
+            })),
+            candidates
           );
           stageTimings.aiEnrichMs = Date.now() - aiStart;
           inputTokens = batchResult.inputTokens;
@@ -219,10 +287,17 @@ export class ExtractNfceUseCase {
           aiItemsEnriched = unseen.length;
           modelUsed = batchResult.model ?? null;
 
+          const unseenGtinMap = new Map(
+            unseen.map((u) => [u.normalizedRawName, u.gtinEan])
+          );
           const newEntries: CatalogEntry[] = [];
           for (const entry of batchResult.items) {
-            cachedCatalog.set(entry.normalizedRawName, entry);
-            newEntries.push(entry);
+            const enrichedWithGtin: CatalogEntry = {
+              ...entry,
+              gtinEan: entry.gtinEan ?? unseenGtinMap.get(entry.normalizedRawName) ?? null,
+            };
+            resolvedCatalog.set(entry.normalizedRawName, enrichedWithGtin);
+            newEntries.push(enrichedWithGtin);
           }
           await this.cacheRepo.upsertCatalogEntries(newEntries);
           extractionMode = "deterministic_ai_batch";
@@ -232,7 +307,7 @@ export class ExtractNfceUseCase {
 
         const draftItems: DraftItemDTO[] = parsedHtml.items.map((it) => {
           const norm = normalizeProductName(it.rawName);
-          const enriched = cachedCatalog.get(norm);
+          const enriched = resolvedCatalog.get(norm);
           return {
             rawName: it.rawName,
             cleanName: enriched?.cleanName ?? it.rawName,
@@ -240,6 +315,13 @@ export class ExtractNfceUseCase {
             canonicalKey: enriched?.canonicalKey ?? norm.replace(/\s+/g, "-"),
             canonicalDisplayName:
               enriched?.canonicalDisplayName ?? enriched?.cleanName ?? it.rawName,
+            variantKey: enriched?.variantKey ?? null,
+            variantDisplayName: enriched?.variantDisplayName ?? null,
+            brand: enriched?.brand ?? null,
+            packSize: enriched?.packSize ?? null,
+            packUnit: enriched?.packUnit ?? null,
+            gtinEan: it.gtinEan ?? enriched?.gtinEan ?? null,
+            lineDiscount: it.lineDiscount ?? 0,
             category: enriched?.category ?? "Outros",
             quantity: it.quantity,
             unit: it.unit,
@@ -254,6 +336,7 @@ export class ExtractNfceUseCase {
           uf: parsedHtml.ufCode,
           storeName: parsedHtml.storeName,
           cnpj: parsedHtml.cnpj,
+          storeAddress: parsedHtml.storeAddress ?? null,
           purchasedAt: parsedHtml.purchasedAt,
           subtotalAmount: parsedHtml.subtotalAmount,
           discountAmount: parsedHtml.discountAmount,
@@ -320,6 +403,8 @@ export class ExtractNfceUseCase {
         extractionMode,
         totalItems: draft.items.length,
         catalogCacheHits,
+        gtinCacheHits,
+        trgmCandidatesUsed,
         aiItemsSent: aiItemsEnriched,
         inputTokens,
         outputTokens,
@@ -341,6 +426,8 @@ export class ExtractNfceUseCase {
           extractionMode,
           aiItemsEnriched,
           catalogCacheHits,
+          gtinCacheHits,
+          trgmCandidatesUsed,
           estimatedTokens: inputTokens + outputTokens,
           hasTotalMismatch: totalMismatch,
           ...(command.requestId ? { requestId: command.requestId } : {}),
