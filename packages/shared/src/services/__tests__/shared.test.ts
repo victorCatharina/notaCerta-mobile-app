@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildPendingExtractionId,
   CATEGORIES,
   calculateCategoryBreakdown,
   calculateMonthlySummary,
@@ -11,6 +12,7 @@ import {
   COMPRAS_MERCADO_HEADERS,
   computeMod11CheckDigit,
   createRequestId,
+  deduplicatePendingExtractions,
   extractNfceFromQr,
   formatItemsToComprasMercadoRows,
   maskAccessKey,
@@ -19,6 +21,8 @@ import {
   optimizeShoppingList,
   parseAccessKey,
   parsePtBrDateTimeToIso,
+  type PendingExtraction,
+  resolvePendingStatusFromErrorCode,
   sanitizeSefazUrl,
   scrubSensitiveText,
   SEED_CANONICAL_PRODUCTS,
@@ -27,6 +31,7 @@ import {
   SEED_SHOPPING_LIST,
   SEED_STORES,
   toComprasMercadoCsv,
+  upsertPendingExtractionInList,
 } from "../../index";
 
 test("supports all 12 categories from Apps Script prompt with Outros fallback", () => {
@@ -209,4 +214,155 @@ test("classifySefazHtml detects receipt, captcha, not_found, blocked, and incomp
     ),
     "incomplete"
   );
+});
+
+test("upsertPendingExtractionInList keeps one entry per qrPayload and preserves latest attempt", () => {
+  const first: PendingExtraction = {
+    id: "pend-1",
+    qrPayload: "https://example.com/nfce?p=abc",
+    accessKey: null,
+    status: "pending",
+    lastError: "Timeout",
+    capturedAt: "2026-12-27T10:00:00.000Z",
+  };
+  const retry: PendingExtraction = {
+    id: "pend-2",
+    qrPayload: "  https://example.com/nfce?p=abc  ",
+    accessKey: null,
+    status: "failed",
+    lastError: "SEFAZ bloqueou",
+    capturedAt: "2026-12-27T10:05:00.000Z",
+  };
+
+  const afterFirst = upsertPendingExtractionInList([], first);
+  const afterRetry = upsertPendingExtractionInList(afterFirst, retry);
+
+  assert.equal(afterRetry.length, 1);
+  assert.equal(afterRetry[0]?.id, "pend-2");
+  assert.equal(afterRetry[0]?.qrPayload, "https://example.com/nfce?p=abc");
+  assert.equal(afterRetry[0]?.status, "failed");
+  assert.equal(afterRetry[0]?.lastError, "SEFAZ bloqueou");
+  assert.equal(afterRetry[0]?.capturedAt, "2026-12-27T10:05:00.000Z");
+});
+
+test("upsertPendingExtractionInList deduplicates across QR URL and raw accessKey", () => {
+  const accessKey = "35261201707818000616656020000388901602079843";
+  const fromUrl: PendingExtraction = {
+    id: `pend-${accessKey}`,
+    qrPayload: `https://www.nfce.fazenda.sp.gov.br/consulta?p=${accessKey}|2|1|1|DEMO`,
+    accessKey,
+    status: "pending",
+    lastError: "Sem internet",
+    capturedAt: "2026-12-27T10:00:00.000Z",
+  };
+  const fromKeyOnly: PendingExtraction = {
+    id: "pend-retry-key",
+    qrPayload: accessKey,
+    accessKey,
+    status: "captcha_required",
+    lastError: "CAPTCHA exigido",
+    capturedAt: "2026-12-27T10:10:00.000Z",
+  };
+
+  const result = upsertPendingExtractionInList([fromUrl], fromKeyOnly);
+
+  assert.equal(result.length, 1);
+  assert.equal(result[0]?.status, "captcha_required");
+  assert.equal(result[0]?.lastError, "CAPTCHA exigido");
+  assert.equal(result[0]?.qrPayload, accessKey);
+});
+
+test("upsertPendingExtractionInList keeps distinct receipts sorted newest-first", () => {
+  const older: PendingExtraction = {
+    id: "pend-a",
+    qrPayload: "payload-a",
+    accessKey: "11111111111111111111111111111111111111111111",
+    status: "pending",
+    lastError: "Erro A",
+    capturedAt: "2026-12-27T09:00:00.000Z",
+  };
+  const newer: PendingExtraction = {
+    id: "pend-b",
+    qrPayload: "payload-b",
+    accessKey: "22222222222222222222222222222222222222222222",
+    status: "failed",
+    lastError: "Erro B",
+    capturedAt: "2026-12-27T11:00:00.000Z",
+  };
+
+  const result = upsertPendingExtractionInList([older], newer);
+
+  assert.equal(result.length, 2);
+  assert.equal(result[0]?.id, "pend-b");
+  assert.equal(result[1]?.id, "pend-a");
+});
+
+test("deduplicatePendingExtractions collapses pre-existing duplicates keeping latest attempt", () => {
+  const key = "35261201707818000616656020000388901602079843";
+  const entries: PendingExtraction[] = [
+    {
+      id: "pend-3",
+      qrPayload: key,
+      accessKey: key,
+      status: "failed",
+      lastError: "Bloqueado",
+      capturedAt: "2026-12-27T12:00:00.000Z",
+    },
+    {
+      id: "pend-1",
+      qrPayload: `https://sefaz.example/?p=${key}`,
+      accessKey: key,
+      status: "pending",
+      lastError: "Timeout 1",
+      capturedAt: "2026-12-27T10:00:00.000Z",
+    },
+    {
+      id: "pend-other",
+      qrPayload: "other-payload",
+      accessKey: null,
+      status: "pending",
+      lastError: "Sem sinal",
+      capturedAt: "2026-12-27T11:00:00.000Z",
+    },
+    {
+      id: "pend-2",
+      qrPayload: `https://sefaz.example/?p=${key}`,
+      accessKey: key,
+      status: "captcha_required",
+      lastError: "CAPTCHA",
+      capturedAt: "2026-12-27T11:30:00.000Z",
+    },
+  ];
+
+  const deduped = deduplicatePendingExtractions(entries);
+
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0]?.id, "pend-3");
+  assert.equal(deduped[0]?.status, "failed");
+  assert.equal(deduped[0]?.lastError, "Bloqueado");
+  assert.equal(deduped[1]?.id, "pend-other");
+});
+
+test("resolvePendingStatusFromErrorCode maps error codes to expected queue statuses", () => {
+  assert.equal(resolvePendingStatusFromErrorCode("NETWORK_ERROR"), "pending");
+  assert.equal(resolvePendingStatusFromErrorCode("SEFAZ_UNAVAILABLE"), "pending");
+  assert.equal(resolvePendingStatusFromErrorCode("CLIENT_CANCELLED"), "pending");
+  assert.equal(
+    resolvePendingStatusFromErrorCode("SEFAZ_CAPTCHA_REQUIRED"),
+    "captcha_required"
+  );
+  assert.equal(resolvePendingStatusFromErrorCode("SEFAZ_BLOCKED"), "failed");
+  assert.equal(resolvePendingStatusFromErrorCode("SEFAZ_NOT_FOUND"), "failed");
+  assert.equal(resolvePendingStatusFromErrorCode("UNKNOWN_ERROR"), "failed");
+});
+
+test("buildPendingExtractionId uses accessKey deterministically and preserves existingId otherwise", () => {
+  const key = "35261201707818000616656020000388901602079843";
+  assert.equal(
+    buildPendingExtractionId(`  ${key}  `, "pend-old"),
+    `pend-${key}`
+  );
+  assert.equal(buildPendingExtractionId(null, "pend-existing"), "pend-existing");
+  assert.equal(buildPendingExtractionId("   ", "pend-existing"), "pend-existing");
+  assert.match(buildPendingExtractionId(null), /^pend-\d+$/);
 });
