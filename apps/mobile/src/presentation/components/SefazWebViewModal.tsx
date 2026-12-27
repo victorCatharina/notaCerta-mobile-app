@@ -2,12 +2,15 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import WebView, { WebViewMessageEvent } from "react-native-webview";
+import { normalizeSefazUrl } from "@notacerta/shared";
 import { tokens } from "../theme/tokens";
 
 export interface SefazWebViewSession {
   id: number;
   url: string;
   requestId?: string;
+  initialVisible?: boolean;
+  initialReason?: "captcha" | "slow";
 }
 
 export interface SefazWebViewTelemetryMeta {
@@ -180,20 +183,22 @@ export function SefazWebViewModal({
     if (!session) return;
 
     settledRef.current = false;
-    wasPromotedRef.current = false;
-    promoteReasonRef.current = null;
-    setMode("hidden");
-    setStatusReason("loading");
+    wasPromotedRef.current = Boolean(session.initialVisible);
+    promoteReasonRef.current = session.initialReason ?? null;
+    setMode(session.initialVisible ? "visible" : "hidden");
+    setStatusReason(session.initialReason ?? "loading");
 
-    const promoteTimer = setTimeout(() => {
-      if (settledRef.current) return;
-      wasPromotedRef.current = true;
-      if (!promoteReasonRef.current) {
-        promoteReasonRef.current = "slow";
-      }
-      setMode("visible");
-      setStatusReason((prev) => (prev === "captcha" ? "captcha" : "slow"));
-    }, HIDDEN_PROMOTE_TIMEOUT_MS);
+    const promoteTimer = session.initialVisible
+      ? null
+      : setTimeout(() => {
+          if (settledRef.current) return;
+          wasPromotedRef.current = true;
+          if (!promoteReasonRef.current) {
+            promoteReasonRef.current = "slow";
+          }
+          setMode("visible");
+          setStatusReason((prev) => (prev === "captcha" ? "captcha" : "slow"));
+        }, HIDDEN_PROMOTE_TIMEOUT_MS);
 
     const hardTimer = setTimeout(() => {
       finish({
@@ -204,14 +209,14 @@ export function SefazWebViewModal({
     }, HARD_TIMEOUT_MS);
 
     return () => {
-      clearTimeout(promoteTimer);
+      if (promoteTimer) clearTimeout(promoteTimer);
       clearTimeout(hardTimer);
     };
   }, [session, finish, buildMeta]);
 
   if (!session) return null;
 
-  const safeUrl = session.url.trim().replace(/\|/g, "%7C");
+  const safeUrl = normalizeSefazUrl(session.url);
   const isVisible = mode === "visible";
 
   const handleMessage = (event: WebViewMessageEvent) => {
@@ -305,7 +310,10 @@ export function SefazWebViewModal({
         style={styles.webview}
         javaScriptEnabled
         domStorageEnabled
-        sharedCookiesEnabled
+        incognito
+        cacheEnabled={false}
+        cacheMode="LOAD_NO_CACHE"
+        sharedCookiesEnabled={false}
         thirdPartyCookiesEnabled
         setSupportMultipleWindows={false}
         originWhitelist={["https://*", "http://*"]}

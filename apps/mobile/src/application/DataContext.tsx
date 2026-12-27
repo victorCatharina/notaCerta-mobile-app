@@ -19,12 +19,14 @@ import {
   Receipt,
   ReceiptDraft,
   ReceiptItem,
+  sanitizeSefazUrl,
   ShoppingListItem,
   Store,
   UnitType,
 } from "@notacerta/shared";
 import { ReceiptSnapshot } from "../domain/ports/IReceiptRepository";
 import { PendingCloudSyncItem } from "../domain/ports/ISyncQueueRepository";
+import { fetchSefazHtmlDirect } from "../infrastructure/sefaz/sefazDirectFetcher";
 import { createRepositories } from "../infrastructure/sqlite/sqliteRepositories";
 import {
   DemoOfflineNfceGateway,
@@ -280,10 +282,75 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           }
 
           if (sefazWebView.isSupported && extractedKey?.qrUrl) {
-            const clientHtml = await sefazWebView.fetchHtml(
-              extractedKey.qrUrl,
-              requestId
+            const direct = await fetchSefazHtmlDirect(extractedKey.qrUrl);
+            const sanitizedHost = sanitizeSefazUrl(extractedKey.qrUrl);
+            const directSeverity = direct.kind === "html" ? "info" : "warn";
+
+            telemetry.addBreadcrumb(
+              "sefaz_direct_fetch",
+              `direct_${direct.kind}`,
+              {
+                host: sanitizedHost,
+                durationMs: direct.durationMs,
+                requestId,
+                statusCode: "statusCode" in direct ? (direct.statusCode ?? null) : null,
+                reason: direct.kind === "fallback_webview" ? direct.reason : null,
+              },
+              directSeverity
             );
+
+            telemetry.trackEvent({
+              eventName: "sefaz_direct_fetch_completed",
+              severity: directSeverity,
+              area: "sefaz_direct_fetch",
+              requestId,
+              errorCode:
+                direct.kind === "html"
+                  ? undefined
+                  : direct.kind === "fallback_webview"
+                    ? direct.reason
+                    : direct.kind,
+              metadata: {
+                host: sanitizedHost,
+                outcome: direct.kind,
+                durationMs: direct.durationMs,
+                statusCode:
+                  "statusCode" in direct ? (direct.statusCode ?? null) : null,
+                reason:
+                  direct.kind === "fallback_webview" ? direct.reason : null,
+              },
+            });
+
+            let clientHtml: string;
+            switch (direct.kind) {
+              case "html":
+                clientHtml = direct.html;
+                break;
+              case "not_found":
+                throw new NfceGatewayError(
+                  "SEFAZ_NOT_FOUND",
+                  direct.message,
+                  requestId
+                );
+              case "timeout":
+                throw new NfceGatewayError(
+                  "NETWORK_ERROR",
+                  direct.message,
+                  requestId
+                );
+              case "fallback_webview":
+                clientHtml = await sefazWebView.fetchHtml(
+                  extractedKey.qrUrl,
+                  requestId,
+                  {
+                    initialVisible: direct.promoteImmediately,
+                    initialReason:
+                      direct.reason === "captcha" ? "captcha" : undefined,
+                  }
+                );
+                break;
+            }
+
             response = await remoteGateway.extract(
               qrPayload,
               forceRefresh,

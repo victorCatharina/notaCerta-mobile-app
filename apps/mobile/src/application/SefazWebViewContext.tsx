@@ -15,9 +15,18 @@ import {
   SefazWebViewSession,
 } from "../presentation/components/SefazWebViewModal";
 
+interface SefazWebViewOptions {
+  initialVisible?: boolean;
+  initialReason?: "captcha" | "slow";
+}
+
 interface SefazWebViewContextValue {
   isSupported: boolean;
-  fetchHtml: (url: string, requestId?: string) => Promise<string>;
+  fetchHtml: (
+    url: string,
+    requestId?: string,
+    options?: SefazWebViewOptions
+  ) => Promise<string>;
 }
 
 interface PendingPromise {
@@ -134,7 +143,11 @@ export function SefazWebViewProvider({
   }, []);
 
   const fetchHtml = useCallback(
-    (url: string, requestId?: string): Promise<string> => {
+    (
+      url: string,
+      requestId?: string,
+      options?: SefazWebViewOptions
+    ): Promise<string> => {
       if (!isSupported) {
         return Promise.reject(
           new NfceGatewayError(
@@ -165,7 +178,13 @@ export function SefazWebViewProvider({
           url,
           requestId,
         };
-        setSession({ id, url, requestId });
+        setSession({
+          id,
+          url,
+          requestId,
+          initialVisible: options?.initialVisible,
+          initialReason: options?.initialReason,
+        });
       });
     },
     [isSupported]
