@@ -31,6 +31,12 @@
           "cameraPermission": "Permitir acesso à câmera para ler o QR Code de notas fiscais (NFC-e)."
         }
       ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Permitir acesso à localização para encontrar promoções e preços de supermercados próximos."
+        }
+      ],
       "expo-sqlite",
       [
         "@sentry/react-native",
