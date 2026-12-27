@@ -7,7 +7,7 @@ export class SefazHttpFetcher implements ISefazFetcher {
   constructor(
     private readonly maxAttempts = 3,
     private readonly logger: ILogger = NOOP_LOGGER,
-    private readonly timeoutMs = 15_000
+    private readonly timeoutMs = 15_000,
   ) {}
 
   async fetchHtml(rawUrl: string): Promise<string> {
@@ -23,8 +23,7 @@ export class SefazHttpFetcher implements ISefazFetcher {
           redirect: "follow",
           signal: AbortSignal.timeout(this.timeoutMs),
           headers: {
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "User-Agent": "NotaCertaRuntime/0.0.1",
             Accept:
               "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -40,7 +39,20 @@ export class SefazHttpFetcher implements ISefazFetcher {
           throw new NfceDomainError(
             "SEFAZ_NOT_FOUND",
             404,
-            "Nota fiscal não encontrada no portal da SEFAZ."
+            "Nota fiscal não encontrada no portal da SEFAZ.",
+          );
+        }
+
+        if (res.status === 403 || res.status === 429) {
+          this.logger.warn("sefaz_fetch_blocked", {
+            attempt,
+            host: sanitizedTarget,
+            httpStatus: res.status,
+          });
+          throw new NfceDomainError(
+            "SEFAZ_BLOCKED",
+            422,
+            `A consulta foi bloqueada pelo portal da SEFAZ (HTTP ${res.status}).`,
           );
         }
 
@@ -81,7 +93,7 @@ export class SefazHttpFetcher implements ISefazFetcher {
     throw new NfceDomainError(
       "SEFAZ_UNAVAILABLE",
       502,
-      `Falha ao consultar a SEFAZ após ${this.maxAttempts} tentativas: ${lastError?.message ?? "erro desconhecido"}`
+      `Falha ao consultar a SEFAZ após ${this.maxAttempts} tentativas: ${lastError?.message ?? "erro desconhecido"}`,
     );
   }
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { SefazHttpFetcher } from "../adapters/sefazHttpFetcher.ts";
 import { SefazParserRegistry, SefazSpHtmlParser } from "../adapters/sefazSpHtmlParser.ts";
 import { ExtractNfceUseCase } from "../application/extractNfceUseCase.ts";
 import { IAiEnricher, ICacheRepository, ISefazFetcher, UsageLogInput } from "../domain/ports.ts";
@@ -609,4 +610,29 @@ test("Telemetry: logs error status and errorCode when SEFAZ fails", async () => 
   assert.equal(cache.usageLogs[0]?.status, "error");
   assert.equal(cache.usageLogs[0]?.errorCode, "SEFAZ_BLOCKED");
   assert.equal(cache.usageLogs[0]?.uf, "35");
+});
+
+test("SefazHttpFetcher fails fast with SEFAZ_BLOCKED on HTTP 403 and 429 without retrying", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const status of [403, 429]) {
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls++;
+        return new Response("Forbidden", { status });
+      };
+
+      const fetcher = new SefazHttpFetcher(3);
+      await assert.rejects(
+        () => fetcher.fetchHtml(SAMPLE_QR),
+        (err: unknown) =>
+          err instanceof NfceDomainError &&
+          err.code === "SEFAZ_BLOCKED" &&
+          err.statusCode === 422
+      );
+      assert.equal(calls, 1, `Expected 1 fetch call for HTTP ${status}`);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
