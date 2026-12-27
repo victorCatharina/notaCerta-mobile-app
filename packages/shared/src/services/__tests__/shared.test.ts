@@ -10,18 +10,29 @@ import {
   coerceCategory,
   compareProductPrices,
   COMPRAS_MERCADO_HEADERS,
+  computeAvailablePeriodsFromReceipts,
   computeMod11CheckDigit,
   createRequestId,
   deduplicatePendingExtractions,
   extractNfceFromQr,
+  extractYearMonthFromIso,
   formatItemsToComprasMercadoRows,
+  formatPeriodLongLabel,
+  formatPeriodPillLabel,
+  groupPeriodsByYear,
+  isValidYearMonth,
   maskAccessKey,
   normalizeSefazUrl,
   normalizeUnit,
   optimizeShoppingList,
   parseAccessKey,
   parsePtBrDateTimeToIso,
+  parseYearMonth,
   type PendingExtraction,
+  type Receipt,
+  reconcileSelectedPeriod,
+  resolveDefaultPeriod,
+  resolveNextPeriodAfterSave,
   resolvePendingStatusFromErrorCode,
   sanitizeSefazUrl,
   scrubSensitiveText,
@@ -365,4 +376,94 @@ test("buildPendingExtractionId uses accessKey deterministically and preserves ex
   assert.equal(buildPendingExtractionId(null, "pend-existing"), "pend-existing");
   assert.equal(buildPendingExtractionId("   ", "pend-existing"), "pend-existing");
   assert.match(buildPendingExtractionId(null), /^pend-\d+$/);
+});
+
+test("period helpers extract year-month safely preserving explicit offsets and UTC local date", () => {
+  assert.equal(isValidYearMonth("2026-11"), true);
+  assert.equal(isValidYearMonth("2026-00"), false);
+  assert.equal(isValidYearMonth("2026-13"), false);
+  assert.equal(isValidYearMonth("26-11"), false);
+  assert.deepEqual(parseYearMonth("2026-11"), { year: 2026, month: 11 });
+  assert.equal(parseYearMonth("invalid"), null);
+
+  assert.equal(extractYearMonthFromIso("2026-11-30T23:45:00-03:00"), "2026-11");
+  assert.equal(extractYearMonthFromIso("2026-11-14"), "2026-11");
+
+  const utcIso = "2026-08-15T12:00:00.000Z";
+  const localDate = new Date(utcIso);
+  const expectedUtcLocal = `${localDate.getFullYear()}-${String(localDate.getMonth() + 1).padStart(2, "0")}`;
+  assert.equal(extractYearMonthFromIso(utcIso), expectedUtcLocal);
+});
+
+test("period formatting, grouping, computation and selection rules", () => {
+  assert.equal(formatPeriodPillLabel("all"), "Todos");
+  assert.equal(formatPeriodPillLabel("2026-11"), "Nov 2026");
+  assert.equal(formatPeriodLongLabel("all"), "Todos os períodos");
+  assert.equal(formatPeriodLongLabel("2026-11"), "Novembro de 2026");
+
+  const seedPeriods = computeAvailablePeriodsFromReceipts(SEED_RECEIPTS);
+  assert.deepEqual(seedPeriods, [
+    {
+      yearMonth: "2026-11",
+      year: 2026,
+      month: 11,
+      receiptCount: 2,
+      totalAmount: 304.8,
+    },
+  ]);
+
+  const extraReceipts: Receipt[] = [
+    ...SEED_RECEIPTS,
+    {
+      id: "rec-2025-12",
+      accessKey: "35251200000000000000000000000000000000000001",
+      storeId: "store-vichesse",
+      purchasedAt: "2025-12-20T10:00:00-03:00",
+      subtotalAmount: 50,
+      discountAmount: 0,
+      totalAmount: 50,
+      itemCount: 1,
+      source: "manual",
+      extractionMode: "manual",
+    },
+    {
+      id: "rec-2026-01",
+      accessKey: "35260100000000000000000000000000000000000002",
+      storeId: "store-vichesse",
+      purchasedAt: "2026-01-05T10:00:00-03:00",
+      subtotalAmount: 80.2,
+      discountAmount: 0,
+      totalAmount: 80.2,
+      itemCount: 2,
+      source: "manual",
+      extractionMode: "manual",
+    },
+  ];
+
+  const periods = computeAvailablePeriodsFromReceipts(extraReceipts);
+  assert.equal(periods[0]?.yearMonth, "2026-11");
+  assert.equal(periods[1]?.yearMonth, "2026-01");
+  assert.equal(periods[2]?.yearMonth, "2025-12");
+
+  const grouped = groupPeriodsByYear(periods);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0]?.year, 2026);
+  assert.equal(grouped[0]?.receiptCount, 3);
+  assert.equal(grouped[0]?.totalAmount, 385);
+  assert.deepEqual(
+    grouped[0]?.periods.map((p) => p.month),
+    [11, 1]
+  );
+  assert.equal(grouped[1]?.year, 2025);
+  assert.equal(grouped[1]?.totalAmount, 50);
+
+  assert.equal(resolveDefaultPeriod(periods), "2026-11");
+  assert.equal(resolveDefaultPeriod([]), "all");
+  assert.equal(resolveNextPeriodAfterSave("all", "2026-12"), "all");
+  assert.equal(resolveNextPeriodAfterSave("2026-11", "2026-11"), "2026-11");
+  assert.equal(resolveNextPeriodAfterSave("2026-11", "2026-12"), "2026-12");
+  assert.equal(reconcileSelectedPeriod("all", periods), "all");
+  assert.equal(reconcileSelectedPeriod("2026-01", periods), "2026-01");
+  assert.equal(reconcileSelectedPeriod("2024-03", periods), "2026-11");
+  assert.equal(reconcileSelectedPeriod("2024-03", []), "all");
 });

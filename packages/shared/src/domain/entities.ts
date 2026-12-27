@@ -111,6 +111,50 @@ export interface MonthlySummary {
   averageTicket: number;
 }
 
+export type PeriodFilter = "all" | string;
+
+export interface AvailablePeriod {
+  yearMonth: string;
+  year: number;
+  month: number;
+  receiptCount: number;
+  totalAmount: number;
+}
+
+export interface PeriodDashboardData {
+  summary: MonthlySummary;
+  categories: CategoryBreakdown[];
+  recentReceipts: Receipt[];
+}
+
+export interface ReceiptPageQuery {
+  period: PeriodFilter;
+  query?: string;
+  category?: CategoryName | "Todas";
+  limit: number;
+  offset: number;
+}
+
+export interface PaginatedReceiptsResult {
+  receipts: Receipt[];
+  items: ReceiptItem[];
+  totalCount: number;
+  hasMore: boolean;
+}
+
+export interface PaginatedReceiptItemsResult {
+  items: ReceiptItem[];
+  receipts: Receipt[];
+  totalCount: number;
+  hasMore: boolean;
+}
+
+export interface PeriodExportData {
+  receipts: Receipt[];
+  items: ReceiptItem[];
+  stores: Store[];
+}
+
 export interface CategoryBreakdown {
   category: CategoryName;
   totalAmount: number;
