@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -13,15 +13,18 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { LogOut, ReceiptText, TrendingDown } from "lucide-react-native";
 import {
-  calculateCategoryBreakdown,
-  calculateMonthlySummary,
   findTopSavingOpportunity,
+  formatPeriodPillLabel,
 } from "@notacerta/shared";
 import { useAuth } from "../../application/AuthContext";
 import { useAppData } from "../../application/DataContext";
 import { useDraftReceipt } from "../../application/DraftReceiptContext";
 import { Card } from "../../presentation/components/Card";
 import { OfflineQueueBanner } from "../../presentation/components/OfflineQueueBanner";
+import {
+  PeriodPickerModal,
+  PeriodPillButton,
+} from "../../presentation/components/PeriodSelector";
 import { ProgressBar } from "../../presentation/components/ProgressBar";
 import { ReceiptCard } from "../../presentation/components/ReceiptCard";
 import { tokens } from "../../presentation/theme/tokens";
@@ -44,14 +47,15 @@ export default function HomeScreen() {
     retryPendingItem,
     dismissPendingItem,
     dismissAllPendingItems,
+    availablePeriods,
+    selectedPeriod,
+    setSelectedPeriod,
+    dashboardData,
   } = useAppData();
   const { setDraft } = useDraftReceipt();
+  const [periodModalVisible, setPeriodModalVisible] = useState(false);
 
-  const summary = useMemo(
-    () => calculateMonthlySummary(receipts, items),
-    [receipts, items],
-  );
-  const categories = useMemo(() => calculateCategoryBreakdown(items), [items]);
+  const { summary, categories, recentReceipts } = dashboardData;
   const topSaving = useMemo(
     () => findTopSavingOpportunity(items, receipts, stores, canonicalProducts),
     [items, receipts, stores, canonicalProducts],
@@ -203,9 +207,10 @@ export default function HomeScreen() {
             <Text style={styles.brandTitle}>NotaCerta</Text>
           </View>
           <View style={styles.headerRight}>
-            <View style={styles.periodPill}>
-              <Text style={styles.periodText}>Nov 2026 ▾</Text>
-            </View>
+            <PeriodPillButton
+              selectedPeriod={selectedPeriod}
+              onPress={() => setPeriodModalVisible(true)}
+            />
             <Pressable onPress={() => void signOut()} style={styles.logoutBtn}>
               <LogOut color={tokens.colors.text.secondary} size={15} />
             </Pressable>
@@ -220,7 +225,11 @@ export default function HomeScreen() {
 
         <View style={styles.heroCard}>
           <View style={styles.heroTop}>
-            <Text style={styles.heroSubtitle}>Total acumulado</Text>
+            <Text style={styles.heroSubtitle}>
+              {selectedPeriod === "all"
+                ? "Total acumulado"
+                : `Total em ${formatPeriodPillLabel(selectedPeriod)}`}
+            </Text>
             {identity && pendingSyncCount > 0 && (
               <Pressable
                 onPress={() => void retryPendingCloudSync()}
@@ -262,10 +271,13 @@ export default function HomeScreen() {
               <TrendingDown color={tokens.colors.brand.primary} size={18} />
             </View>
             <View style={styles.insightContent}>
-              <Text style={styles.insightTitle}>
-                Economize {topSaving.savingPercent.toFixed(1).replace(".", ",")}
-                % comprando {topSaving.displayName}
-              </Text>
+              <View style={styles.insightTitleRow}>
+                <Text style={styles.insightTitle} numberOfLines={2}>
+                  Economize{" "}
+                  {topSaving.savingPercent.toFixed(1).replace(".", ",")}%
+                  comprando {topSaving.displayName}
+                </Text>
+              </View>
               <Text style={styles.insightSub}>
                 {topSaving.offers[0]!.storeShortName}{" "}
                 {formatCurrency(topSaving.offers[0]!.unitPrice)}/
@@ -274,6 +286,7 @@ export default function HomeScreen() {
                 {formatCurrency(topSaving.offers[1]!.unitPrice)}/
                 {topSaving.unit.toLowerCase()}
               </Text>
+              <Text style={styles.insightMeta}>Baseado no histórico geral</Text>
             </View>
           </Pressable>
         )}
@@ -286,24 +299,30 @@ export default function HomeScreen() {
             </Text>
           </View>
           <View style={styles.catList}>
-            {categories.map((cat) => {
-              const catPalette = tokens.colors.category[cat.category];
-              return (
-                <View key={cat.category} style={styles.catRow}>
-                  <View style={styles.catRowTop}>
-                    <Text style={styles.catName}>{cat.category}</Text>
-                    <Text style={styles.catValue}>
-                      {formatCurrency(cat.totalAmount)} ·{" "}
-                      {Math.round(cat.percentage)}%
-                    </Text>
+            {categories.length === 0 ? (
+              <Text style={styles.emptySectionText}>
+                Sem gastos registrados neste período.
+              </Text>
+            ) : (
+              categories.map((cat) => {
+                const catPalette = tokens.colors.category[cat.category];
+                return (
+                  <View key={cat.category} style={styles.catRow}>
+                    <View style={styles.catRowTop}>
+                      <Text style={styles.catName}>{cat.category}</Text>
+                      <Text style={styles.catValue}>
+                        {formatCurrency(cat.totalAmount)} ·{" "}
+                        {Math.round(cat.percentage)}%
+                      </Text>
+                    </View>
+                    <ProgressBar
+                      percentage={cat.percentage}
+                      color={catPalette.color}
+                    />
                   </View>
-                  <ProgressBar
-                    percentage={cat.percentage}
-                    color={catPalette.color}
-                  />
-                </View>
-              );
-            })}
+                );
+              })
+            )}
           </View>
         </Card>
 
@@ -314,16 +333,32 @@ export default function HomeScreen() {
           </Pressable>
         </View>
         <View style={styles.receiptsList}>
-          {receipts.slice(0, 4).map((receipt) => (
-            <ReceiptCard
-              key={receipt.id}
-              receipt={receipt}
-              store={storeMap.get(receipt.storeId)}
-              onPress={() => router.push(`/receipt/${receipt.id}`)}
-            />
-          ))}
+          {recentReceipts.length === 0 ? (
+            <Card>
+              <Text style={styles.emptySectionText}>
+                Nenhuma nota encontrada para este período.
+              </Text>
+            </Card>
+          ) : (
+            recentReceipts.map((receipt) => (
+              <ReceiptCard
+                key={receipt.id}
+                receipt={receipt}
+                store={storeMap.get(receipt.storeId)}
+                onPress={() => router.push(`/receipt/${receipt.id}`)}
+              />
+            ))
+          )}
         </View>
       </ScrollView>
+
+      <PeriodPickerModal
+        visible={periodModalVisible}
+        periods={availablePeriods}
+        selectedPeriod={selectedPeriod}
+        onSelect={setSelectedPeriod}
+        onClose={() => setPeriodModalVisible(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -355,19 +390,6 @@ const styles = StyleSheet.create({
   brandTitle: {
     fontSize: 19,
     fontWeight: "800",
-    color: tokens.colors.text.primary,
-  },
-  periodPill: {
-    backgroundColor: tokens.colors.bg.surface,
-    borderColor: tokens.colors.border.subtle,
-    borderWidth: 1,
-    borderRadius: tokens.radius.full,
-    paddingHorizontal: 12,
-    paddingVertical: 5,
-  },
-  periodText: {
-    fontSize: 11.5,
-    fontWeight: "600",
     color: tokens.colors.text.primary,
   },
   logoutBtn: {
@@ -463,6 +485,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   insightContent: { flex: 1, gap: 2 },
+  insightTitleRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   insightTitle: {
     fontSize: 13,
     fontWeight: "700",
@@ -472,6 +495,18 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: "500",
     color: tokens.colors.text.secondary,
+  },
+  insightMeta: {
+    fontSize: 10.5,
+    fontWeight: "600",
+    color: tokens.colors.text.muted,
+    marginTop: 1,
+  },
+  emptySectionText: {
+    fontSize: 12.5,
+    color: tokens.colors.text.secondary,
+    textAlign: "center",
+    paddingVertical: 8,
   },
   sectionCard: { gap: 12 },
   sectionHeader: {
