@@ -6,11 +6,11 @@ import {
   ISefazFetcher,
   StageTimings,
   UsageLogInput,
-} from "../domain/ports";
+} from "../domain/ports.ts";
 import {
   MAX_CLIENT_HTML_LENGTH,
   validateSefazHtml,
-} from "../domain/sefazHtmlGuard";
+} from "../domain/sefazHtmlGuard.ts";
 import {
   CatalogEntry,
   DraftItemDTO,
@@ -20,8 +20,8 @@ import {
   NfceDomainError,
   normalizeProductName,
   ReceiptDraftDTO,
-} from "../domain/types";
-import { NOOP_LOGGER } from "../infrastructure/logger";
+} from "../domain/types.ts";
+import { NOOP_LOGGER } from "../infrastructure/logger.ts";
 
 export interface ExtractNfceCommand {
   qrPayload: string;
