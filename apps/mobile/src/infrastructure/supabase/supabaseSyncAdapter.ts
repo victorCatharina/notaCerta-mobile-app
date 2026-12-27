@@ -1,4 +1,11 @@
-import { Receipt, ReceiptItem, ShoppingListItem, Store } from "@notacerta/shared";
+import {
+  AvailablePeriod,
+  extractYearMonthFromIso,
+  Receipt,
+  ReceiptItem,
+  ShoppingListItem,
+  Store,
+} from "@notacerta/shared";
 import { supabase } from "./client";
 
 /**
@@ -37,6 +44,7 @@ export class SupabaseSyncAdapter {
           store_id: storeRow.id,
           access_key: receipt.accessKey,
           purchased_at: receipt.purchasedAt,
+          purchased_year_month: extractYearMonthFromIso(receipt.purchasedAt),
           subtotal_amount: receipt.subtotalAmount,
           discount_amount: receipt.discountAmount,
           total_amount: receipt.totalAmount,
@@ -81,6 +89,27 @@ export class SupabaseSyncAdapter {
       );
       if (itemsErr) throw new Error(itemsErr.message);
     }
+  }
+
+  async getAvailablePeriods(): Promise<AvailablePeriod[]> {
+    const { data, error } = await supabase.rpc("get_available_receipt_periods");
+    if (error) {
+      throw new Error(error.message);
+    }
+    const rows = (data ?? []) as Array<{
+      year_month: string;
+      year: number;
+      month: number;
+      receipt_count: number;
+      total_amount: number | string;
+    }>;
+    return rows.map((row) => ({
+      yearMonth: row.year_month,
+      year: Number(row.year),
+      month: Number(row.month),
+      receiptCount: Number(row.receipt_count),
+      totalAmount: Number(row.total_amount),
+    }));
   }
 
   async syncShoppingItem(userId: string, item: ShoppingListItem): Promise<void> {

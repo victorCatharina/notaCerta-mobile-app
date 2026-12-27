@@ -1,15 +1,28 @@
-import { Platform } from "react-native";
+﻿import { Platform } from "react-native";
 import * as SQLite from "expo-sqlite";
 import {
+  AvailablePeriod,
+  calculateCategoryBreakdown,
+  calculateMonthlySummary,
   CanonicalProduct,
   CategoryName,
+  computeAvailablePeriodsFromReceipts,
   ExtractionMode,
+  extractYearMonthFromIso,
+  isValidYearMonth,
   matchesPendingExtraction,
   normalizeAccessKey,
+  PaginatedReceiptItemsResult,
+  PaginatedReceiptsResult,
+  parseYearMonth,
   PendingExtraction,
+  PeriodDashboardData,
+  PeriodExportData,
+  PeriodFilter,
   ProductAlias,
   Receipt,
   ReceiptItem,
+  ReceiptPageQuery,
   SEED_CANONICAL_PRODUCTS,
   SEED_ITEMS,
   SEED_PRODUCT_ALIASES,
@@ -32,10 +45,104 @@ import {
   PendingCloudSyncItem,
 } from "../../domain/ports/ISyncQueueRepository";
 import { telemetry } from "../telemetry/telemetryService";
-import { SQLITE_SCHEMA_DDL } from "./schema";
+import { SQLITE_PERIOD_INDEXES_DDL, SQLITE_SCHEMA_DDL } from "./schema";
 
 let sharedDbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let transactionQueue: Promise<void> = Promise.resolve();
+
+function round2(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+async function ensurePeriodSchema(db: SQLite.SQLiteDatabase): Promise<void> {
+  const columns = await db.getAllAsync<{ name: string }>(
+    "PRAGMA table_info(receipts)"
+  );
+  const hasYearMonthColumn = columns.some(
+    (col) => col.name === "purchased_year_month"
+  );
+  if (!hasYearMonthColumn) {
+    await db.execAsync(
+      "ALTER TABLE receipts ADD COLUMN purchased_year_month TEXT NOT NULL DEFAULT ''"
+    );
+  }
+
+  await db.execAsync(SQLITE_PERIOD_INDEXES_DDL);
+
+  const missingRows = await db.getAllAsync<{
+    id: string;
+    purchased_at: string;
+  }>(
+    "SELECT id, purchased_at FROM receipts WHERE purchased_year_month = '' OR purchased_year_month IS NULL"
+  );
+  for (const row of missingRows) {
+    const yearMonth = extractYearMonthFromIso(row.purchased_at);
+    await db.runAsync(
+      "UPDATE receipts SET purchased_year_month = ? WHERE id = ?",
+      [yearMonth, row.id]
+    );
+  }
+
+  const counts = await db.getFirstAsync<{
+    receipt_count: number;
+    summary_count: number;
+  }>(
+    "SELECT (SELECT COUNT(*) FROM receipts) as receipt_count, (SELECT COUNT(*) FROM receipt_period_summaries) as summary_count"
+  );
+  const shouldRebuild =
+    (missingRows.length > 0 || (counts?.summary_count ?? 0) === 0) &&
+    (counts?.receipt_count ?? 0) > 0;
+
+  if (shouldRebuild) {
+    const now = new Date().toISOString();
+    const groups = await db.getAllAsync<{
+      year_month: string;
+      receipt_count: number;
+      total_amount: number;
+    }>(
+      `SELECT purchased_year_month as year_month, COUNT(*) as receipt_count, ROUND(SUM(total_amount), 2) as total_amount
+       FROM receipts
+       WHERE purchased_year_month <> ''
+       GROUP BY purchased_year_month`
+    );
+    await db.runAsync("DELETE FROM receipt_period_summaries");
+    for (const group of groups) {
+      const parsed = parseYearMonth(group.year_month);
+      if (!parsed) continue;
+      await db.runAsync(
+        `INSERT INTO receipt_period_summaries (year_month, year, month, receipt_count, total_amount, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          group.year_month,
+          parsed.year,
+          parsed.month,
+          group.receipt_count,
+          round2(group.total_amount),
+          now,
+        ]
+      );
+    }
+  }
+}
+
+async function upsertReceiptPeriodSummary(
+  db: SQLite.SQLiteDatabase,
+  yearMonth: string,
+  totalAmount: number,
+  updatedAt: string
+): Promise<void> {
+  const parsed = parseYearMonth(yearMonth);
+  if (!parsed) return;
+  await db.runAsync(
+    `INSERT INTO receipt_period_summaries (year_month, year, month, receipt_count, total_amount, updated_at)
+     VALUES (?, ?, ?, 1, ?, ?)
+     ON CONFLICT(year_month) DO UPDATE SET
+       receipt_count = receipt_count + 1,
+       total_amount = ROUND(total_amount + excluded.total_amount, 2),
+       updated_at = excluded.updated_at`,
+    [yearMonth, parsed.year, parsed.month, round2(totalAmount), updatedAt]
+  );
+}
 
 async function getSqliteDb(): Promise<SQLite.SQLiteDatabase> {
   if (!sharedDbPromise) {
@@ -43,6 +150,7 @@ async function getSqliteDb(): Promise<SQLite.SQLiteDatabase> {
       try {
         const db = await SQLite.openDatabaseAsync("notacerta_v2.db");
         await db.execAsync(SQLITE_SCHEMA_DDL);
+        await ensurePeriodSchema(db);
         return db;
       } catch (err) {
         sharedDbPromise = null;
@@ -86,7 +194,7 @@ async function runInTransaction<T>(
 }
 
 // -----------------------------------------------------------------------------
-// In-Memory Implementations (Web & Fast Unit Tests — Liskov Substitutable)
+// In-Memory Implementations (Web & Fast Unit Tests â€” Liskov Substitutable)
 // -----------------------------------------------------------------------------
 export class MemoryReceiptRepository implements IReceiptRepository {
   private stores = [...SEED_STORES];
@@ -106,6 +214,137 @@ export class MemoryReceiptRepository implements IReceiptRepository {
       items: [...this.items],
       canonicalProducts: [...this.canonicalProducts],
       aliases: [...this.aliases],
+    };
+  }
+
+  private getSortedReceiptsByPeriod(period: PeriodFilter): Receipt[] {
+    const sorted = [...this.receipts].sort((a, b) =>
+      b.purchasedAt.localeCompare(a.purchasedAt)
+    );
+    if (period === "all" || !isValidYearMonth(period)) return sorted;
+    return sorted.filter((r) => extractYearMonthFromIso(r.purchasedAt) === period);
+  }
+
+  async getAvailablePeriods(): Promise<AvailablePeriod[]> {
+    return computeAvailablePeriodsFromReceipts(this.receipts);
+  }
+
+  async getDashboardByPeriod(
+    period: PeriodFilter,
+    recentLimit = 4
+  ): Promise<PeriodDashboardData> {
+    const periodReceipts = this.getSortedReceiptsByPeriod(period);
+    const receiptIds = new Set(periodReceipts.map((r) => r.id));
+    const periodItems = this.items.filter((it) => receiptIds.has(it.receiptId));
+    return {
+      summary: calculateMonthlySummary(periodReceipts, periodItems),
+      categories: calculateCategoryBreakdown(periodItems),
+      recentReceipts: periodReceipts.slice(0, recentLimit),
+    };
+  }
+
+  async getReceiptsPage(
+    query: ReceiptPageQuery
+  ): Promise<PaginatedReceiptsResult> {
+    const periodReceipts = this.getSortedReceiptsByPeriod(query.period);
+    const storeMap = new Map(this.stores.map((s) => [s.id, s]));
+    const receiptMap = new Map(periodReceipts.map((r) => [r.id, r]));
+    const q = (query.query ?? "").trim().toLowerCase();
+    const category = query.category ?? "Todas";
+
+    const matchingItems = this.items.filter((it) => {
+      const rec = receiptMap.get(it.receiptId);
+      if (!rec) return false;
+      if (category !== "Todas" && it.category !== category) return false;
+      if (!q) return true;
+      const st = storeMap.get(rec.storeId);
+      return (
+        (it.cleanName || it.rawName).toLowerCase().includes(q) ||
+        it.rawName.toLowerCase().includes(q) ||
+        (st?.name.toLowerCase().includes(q) ?? false) ||
+        (st?.cnpj.includes(q) ?? false)
+      );
+    });
+
+    const filteredReceipts =
+      q || category !== "Todas"
+        ? periodReceipts.filter((r) =>
+            matchingItems.some((it) => it.receiptId === r.id)
+          )
+        : periodReceipts;
+
+    const totalCount = filteredReceipts.length;
+    const pageReceipts = filteredReceipts.slice(
+      query.offset,
+      query.offset + query.limit
+    );
+    const pageReceiptIds = new Set(pageReceipts.map((r) => r.id));
+    const pageItems = matchingItems.filter((it) =>
+      pageReceiptIds.has(it.receiptId)
+    );
+
+    return {
+      receipts: pageReceipts,
+      items: pageItems,
+      totalCount,
+      hasMore: query.offset + pageReceipts.length < totalCount,
+    };
+  }
+
+  async getReceiptItemsPage(
+    query: ReceiptPageQuery
+  ): Promise<PaginatedReceiptItemsResult> {
+    const periodReceipts = this.getSortedReceiptsByPeriod(query.period);
+    const storeMap = new Map(this.stores.map((s) => [s.id, s]));
+    const receiptMap = new Map(periodReceipts.map((r) => [r.id, r]));
+    const receiptOrder = new Map(periodReceipts.map((r, idx) => [r.id, idx]));
+    const q = (query.query ?? "").trim().toLowerCase();
+    const category = query.category ?? "Todas";
+
+    const matchingItems = this.items
+      .filter((it) => {
+        const rec = receiptMap.get(it.receiptId);
+        if (!rec) return false;
+        if (category !== "Todas" && it.category !== category) return false;
+        if (!q) return true;
+        const st = storeMap.get(rec.storeId);
+        return (
+          (it.cleanName || it.rawName).toLowerCase().includes(q) ||
+          it.rawName.toLowerCase().includes(q) ||
+          (st?.name.toLowerCase().includes(q) ?? false) ||
+          (st?.cnpj.includes(q) ?? false)
+        );
+      })
+      .sort((a, b) => {
+        const orderA = receiptOrder.get(a.receiptId) ?? 0;
+        const orderB = receiptOrder.get(b.receiptId) ?? 0;
+        if (orderA !== orderB) return orderA - orderB;
+        return a.lineIndex - b.lineIndex;
+      });
+
+    const totalCount = matchingItems.length;
+    const pageItems = matchingItems.slice(
+      query.offset,
+      query.offset + query.limit
+    );
+    const pageReceiptIds = new Set(pageItems.map((it) => it.receiptId));
+    const pageReceipts = periodReceipts.filter((r) => pageReceiptIds.has(r.id));
+
+    return {
+      items: pageItems,
+      receipts: pageReceipts,
+      totalCount,
+      hasMore: query.offset + pageItems.length < totalCount,
+    };
+  }
+
+  async getExportDataByPeriod(period: PeriodFilter): Promise<PeriodExportData> {
+    const periodReceipts = this.getSortedReceiptsByPeriod(period);
+    const receiptIds = new Set(periodReceipts.map((r) => r.id));
+    return {
+      receipts: periodReceipts,
+      items: this.items.filter((it) => receiptIds.has(it.receiptId)),
+      stores: [...this.stores],
     };
   }
 
@@ -237,13 +476,15 @@ export class SqliteReceiptRepository implements IReceiptRepository {
         );
       }
       for (const r of SEED_RECEIPTS) {
+        const yearMonth = extractYearMonthFromIso(r.purchasedAt);
         await db.runAsync(
-          "INSERT OR IGNORE INTO receipts (id, access_key, store_id, purchased_at, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "INSERT OR IGNORE INTO receipts (id, access_key, store_id, purchased_at, purchased_year_month, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           [
-            r.id, r.accessKey, r.storeId, r.purchasedAt, r.subtotalAmount,
+            r.id, r.accessKey, r.storeId, r.purchasedAt, yearMonth, r.subtotalAmount,
             r.discountAmount, r.totalAmount, r.itemCount, r.source, r.extractionMode, now,
           ]
         );
+        await upsertReceiptPeriodSummary(db, yearMonth, r.totalAmount, now);
       }
       for (const it of SEED_ITEMS) {
         await db.runAsync(
@@ -317,6 +558,471 @@ export class SqliteReceiptRepository implements IReceiptRepository {
     };
   }
 
+  async getAvailablePeriods(): Promise<AvailablePeriod[]> {
+    const db = await getSqliteDb();
+    const rows = await db.getAllAsync<{
+      year_month: string;
+      year: number;
+      month: number;
+      receipt_count: number;
+      total_amount: number;
+    }>(
+      `SELECT year_month, year, month, receipt_count, total_amount
+       FROM receipt_period_summaries
+       WHERE receipt_count > 0
+       ORDER BY year DESC, month DESC`
+    );
+    return rows.map((r) => ({
+      yearMonth: r.year_month,
+      year: r.year,
+      month: r.month,
+      receiptCount: r.receipt_count,
+      totalAmount: round2(r.total_amount),
+    }));
+  }
+
+  async getDashboardByPeriod(
+    period: PeriodFilter,
+    recentLimit = 4
+  ): Promise<PeriodDashboardData> {
+    const db = await getSqliteDb();
+    const useFilter = period !== "all" && isValidYearMonth(period);
+    const params: (string | number)[] = useFilter ? [period] : [];
+    const receiptWhere = useFilter ? "WHERE purchased_year_month = ?" : "";
+    const joinedWhere = useFilter ? "WHERE r.purchased_year_month = ?" : "";
+
+    const receiptAgg = await db.getFirstAsync<{
+      receipt_count: number;
+      receipts_total: number;
+    }>(
+      `SELECT COUNT(*) as receipt_count, COALESCE(SUM(total_amount), 0) as receipts_total
+       FROM receipts ${receiptWhere}`,
+      params
+    );
+
+    const categoryRows = await db.getAllAsync<{
+      category: CategoryName;
+      item_count: number;
+      total_amount: number;
+    }>(
+      `SELECT ri.category as category, COUNT(*) as item_count, ROUND(SUM(ri.total_price), 2) as total_amount
+       FROM receipt_items ri
+       INNER JOIN receipts r ON r.id = ri.receipt_id
+       ${joinedWhere}
+       GROUP BY ri.category
+       ORDER BY total_amount DESC`,
+      params
+    );
+
+    const itemCount = categoryRows.reduce((acc, row) => acc + row.item_count, 0);
+    const grandTotal = round2(
+      categoryRows.reduce((acc, row) => acc + row.total_amount, 0)
+    );
+    const receiptCount = receiptAgg?.receipt_count ?? 0;
+    const totalAmount =
+      receiptCount > 0 && itemCount === 0
+        ? round2(receiptAgg?.receipts_total ?? 0)
+        : grandTotal;
+    const averageTicket =
+      receiptCount > 0 ? round2(totalAmount / receiptCount) : 0;
+
+    const categories = categoryRows
+      .filter((row) => row.item_count > 0)
+      .map((row) => ({
+        category: row.category,
+        totalAmount: round2(row.total_amount),
+        percentage:
+          grandTotal > 0 ? round2((row.total_amount / grandTotal) * 100) : 0,
+        itemCount: row.item_count,
+      }));
+
+    const recentRows = await db.getAllAsync<{
+      id: string;
+      access_key: string;
+      store_id: string;
+      purchased_at: string;
+      subtotal_amount: number;
+      discount_amount: number;
+      total_amount: number;
+      item_count: number;
+      source: Receipt["source"];
+      extraction_mode: ExtractionMode;
+    }>(
+      `SELECT id, access_key, store_id, purchased_at, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode
+       FROM receipts ${receiptWhere}
+       ORDER BY purchased_at DESC
+       LIMIT ?`,
+      [...params, recentLimit]
+    );
+
+    return {
+      summary: { totalAmount, receiptCount, itemCount, averageTicket },
+      categories,
+      recentReceipts: recentRows.map((r) => ({
+        id: r.id,
+        accessKey: r.access_key,
+        storeId: r.store_id,
+        purchasedAt: r.purchased_at,
+        subtotalAmount: r.subtotal_amount,
+        discountAmount: r.discount_amount,
+        totalAmount: r.total_amount,
+        itemCount: r.item_count,
+        source: r.source,
+        extractionMode: r.extraction_mode,
+      })),
+    };
+  }
+
+  async getReceiptsPage(
+    query: ReceiptPageQuery
+  ): Promise<PaginatedReceiptsResult> {
+    const db = await getSqliteDb();
+    const conditions: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (query.period !== "all" && isValidYearMonth(query.period)) {
+      conditions.push("r.purchased_year_month = ?");
+      params.push(query.period);
+    }
+
+    const q = (query.query ?? "").trim().toLowerCase();
+    const hasCategory = Boolean(query.category && query.category !== "Todas");
+
+    if (hasCategory || q) {
+      const existsConditions: string[] = ["ri.receipt_id = r.id"];
+      if (hasCategory && query.category) {
+        existsConditions.push("ri.category = ?");
+        params.push(query.category);
+      }
+      if (q) {
+        const pattern = `%${q}%`;
+        existsConditions.push(
+          "(LOWER(ri.clean_name) LIKE ? OR LOWER(ri.raw_name) LIKE ? OR LOWER(s.name) LIKE ? OR s.cnpj LIKE ?)"
+        );
+        params.push(pattern, pattern, pattern, `%${(query.query ?? "").trim()}%`);
+      }
+      conditions.push(
+        `EXISTS (SELECT 1 FROM receipt_items ri WHERE ${existsConditions.join(" AND ")})`
+      );
+    }
+
+    const whereClause =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const countRow = await db.getFirstAsync<{ total: number }>(
+      `SELECT COUNT(*) as total
+       FROM receipts r
+       LEFT JOIN stores s ON s.id = r.store_id
+       ${whereClause}`,
+      params
+    );
+    const totalCount = countRow?.total ?? 0;
+
+    const receiptRows = await db.getAllAsync<{
+      id: string;
+      access_key: string;
+      store_id: string;
+      purchased_at: string;
+      subtotal_amount: number;
+      discount_amount: number;
+      total_amount: number;
+      item_count: number;
+      source: Receipt["source"];
+      extraction_mode: ExtractionMode;
+    }>(
+      `SELECT r.id, r.access_key, r.store_id, r.purchased_at, r.subtotal_amount, r.discount_amount, r.total_amount, r.item_count, r.source, r.extraction_mode
+       FROM receipts r
+       LEFT JOIN stores s ON s.id = r.store_id
+       ${whereClause}
+       ORDER BY r.purchased_at DESC
+       LIMIT ? OFFSET ?`,
+      [...params, query.limit, query.offset]
+    );
+
+    const receipts: Receipt[] = receiptRows.map((r) => ({
+      id: r.id,
+      accessKey: r.access_key,
+      storeId: r.store_id,
+      purchasedAt: r.purchased_at,
+      subtotalAmount: r.subtotal_amount,
+      discountAmount: r.discount_amount,
+      totalAmount: r.total_amount,
+      itemCount: r.item_count,
+      source: r.source,
+      extractionMode: r.extraction_mode,
+    }));
+
+    let items: ReceiptItem[] = [];
+    if (receipts.length > 0) {
+      const placeholders = receipts.map(() => "?").join(", ");
+      const itemParams: (string | number)[] = receipts.map((r) => r.id);
+      const itemConditions = [`receipt_id IN (${placeholders})`];
+      if (hasCategory && query.category) {
+        itemConditions.push("category = ?");
+        itemParams.push(query.category);
+      }
+
+      const itemRows = await db.getAllAsync<{
+        id: string;
+        receipt_id: string;
+        raw_name: string;
+        clean_name: string;
+        normalized_name: string;
+        canonical_key: string;
+        canonical_display_name: string;
+        category: CategoryName;
+        quantity: number;
+        unit: UnitType;
+        unit_price: number;
+        total_price: number;
+        line_index: number;
+      }>(
+        `SELECT id, receipt_id, raw_name, clean_name, normalized_name, canonical_key, canonical_display_name, category, quantity, unit, unit_price, total_price, line_index
+         FROM receipt_items
+         WHERE ${itemConditions.join(" AND ")}
+         ORDER BY line_index ASC`,
+        itemParams
+      );
+      items = itemRows.map((r) => ({
+        id: r.id,
+        receiptId: r.receipt_id,
+        rawName: r.raw_name,
+        cleanName: r.clean_name,
+        normalizedName: r.normalized_name,
+        canonicalKey: r.canonical_key,
+        canonicalDisplayName: r.canonical_display_name,
+        category: r.category,
+        quantity: r.quantity,
+        unit: r.unit,
+        unitPrice: r.unit_price,
+        totalPrice: r.total_price,
+        lineIndex: r.line_index,
+      }));
+    }
+
+    return {
+      receipts,
+      items,
+      totalCount,
+      hasMore: query.offset + receipts.length < totalCount,
+    };
+  }
+
+  async getReceiptItemsPage(
+    query: ReceiptPageQuery
+  ): Promise<PaginatedReceiptItemsResult> {
+    const db = await getSqliteDb();
+    const conditions: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (query.period !== "all" && isValidYearMonth(query.period)) {
+      conditions.push("r.purchased_year_month = ?");
+      params.push(query.period);
+    }
+
+    if (query.category && query.category !== "Todas") {
+      conditions.push("ri.category = ?");
+      params.push(query.category);
+    }
+
+    const rawQ = (query.query ?? "").trim();
+    if (rawQ) {
+      const lowerPattern = `%${rawQ.toLowerCase()}%`;
+      conditions.push(
+        "(LOWER(ri.clean_name) LIKE ? OR LOWER(ri.raw_name) LIKE ? OR LOWER(s.name) LIKE ? OR s.cnpj LIKE ?)"
+      );
+      params.push(lowerPattern, lowerPattern, lowerPattern, `%${rawQ}%`);
+    }
+
+    const whereClause =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const countRow = await db.getFirstAsync<{ total: number }>(
+      `SELECT COUNT(*) as total
+       FROM receipt_items ri
+       INNER JOIN receipts r ON r.id = ri.receipt_id
+       LEFT JOIN stores s ON s.id = r.store_id
+       ${whereClause}`,
+      params
+    );
+    const totalCount = countRow?.total ?? 0;
+
+    const rows = await db.getAllAsync<{
+      id: string;
+      receipt_id: string;
+      raw_name: string;
+      clean_name: string;
+      normalized_name: string;
+      canonical_key: string;
+      canonical_display_name: string;
+      category: CategoryName;
+      quantity: number;
+      unit: UnitType;
+      unit_price: number;
+      total_price: number;
+      line_index: number;
+    }>(
+      `SELECT ri.id, ri.receipt_id, ri.raw_name, ri.clean_name, ri.normalized_name, ri.canonical_key, ri.canonical_display_name, ri.category, ri.quantity, ri.unit, ri.unit_price, ri.total_price, ri.line_index
+       FROM receipt_items ri
+       INNER JOIN receipts r ON r.id = ri.receipt_id
+       LEFT JOIN stores s ON s.id = r.store_id
+       ${whereClause}
+       ORDER BY r.purchased_at DESC, ri.line_index ASC
+       LIMIT ? OFFSET ?`,
+      [...params, query.limit, query.offset]
+    );
+
+    const items: ReceiptItem[] = rows.map((r) => ({
+      id: r.id,
+      receiptId: r.receipt_id,
+      rawName: r.raw_name,
+      cleanName: r.clean_name,
+      normalizedName: r.normalized_name,
+      canonicalKey: r.canonical_key,
+      canonicalDisplayName: r.canonical_display_name,
+      category: r.category,
+      quantity: r.quantity,
+      unit: r.unit,
+      unitPrice: r.unit_price,
+      totalPrice: r.total_price,
+      lineIndex: r.line_index,
+    }));
+
+    let receipts: Receipt[] = [];
+    const distinctIds = Array.from(new Set(items.map((it) => it.receiptId)));
+    if (distinctIds.length > 0) {
+      const placeholders = distinctIds.map(() => "?").join(", ");
+      const receiptRows = await db.getAllAsync<{
+        id: string;
+        access_key: string;
+        store_id: string;
+        purchased_at: string;
+        subtotal_amount: number;
+        discount_amount: number;
+        total_amount: number;
+        item_count: number;
+        source: Receipt["source"];
+        extraction_mode: ExtractionMode;
+      }>(
+        `SELECT id, access_key, store_id, purchased_at, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode
+         FROM receipts
+         WHERE id IN (${placeholders})`,
+        distinctIds
+      );
+      receipts = receiptRows.map((r) => ({
+        id: r.id,
+        accessKey: r.access_key,
+        storeId: r.store_id,
+        purchasedAt: r.purchased_at,
+        subtotalAmount: r.subtotal_amount,
+        discountAmount: r.discount_amount,
+        totalAmount: r.total_amount,
+        itemCount: r.item_count,
+        source: r.source,
+        extractionMode: r.extraction_mode,
+      }));
+    }
+
+    return {
+      items,
+      receipts,
+      totalCount,
+      hasMore: query.offset + items.length < totalCount,
+    };
+  }
+
+  async getExportDataByPeriod(period: PeriodFilter): Promise<PeriodExportData> {
+    const db = await getSqliteDb();
+    const useFilter = period !== "all" && isValidYearMonth(period);
+    const params: (string | number)[] = useFilter ? [period] : [];
+    const receiptWhere = useFilter ? "WHERE purchased_year_month = ?" : "";
+    const itemWhere = useFilter ? "WHERE r.purchased_year_month = ?" : "";
+
+    const [storeRows, receiptRows, itemRows] = await Promise.all([
+      db.getAllAsync<{
+        id: string;
+        cnpj: string;
+        name: string;
+        short_name: string;
+      }>("SELECT id, cnpj, name, short_name FROM stores"),
+      db.getAllAsync<{
+        id: string;
+        access_key: string;
+        store_id: string;
+        purchased_at: string;
+        subtotal_amount: number;
+        discount_amount: number;
+        total_amount: number;
+        item_count: number;
+        source: Receipt["source"];
+        extraction_mode: ExtractionMode;
+      }>(
+        `SELECT id, access_key, store_id, purchased_at, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode
+         FROM receipts ${receiptWhere}
+         ORDER BY purchased_at DESC`,
+        params
+      ),
+      db.getAllAsync<{
+        id: string;
+        receipt_id: string;
+        raw_name: string;
+        clean_name: string;
+        normalized_name: string;
+        canonical_key: string;
+        canonical_display_name: string;
+        category: CategoryName;
+        quantity: number;
+        unit: UnitType;
+        unit_price: number;
+        total_price: number;
+        line_index: number;
+      }>(
+        `SELECT ri.id, ri.receipt_id, ri.raw_name, ri.clean_name, ri.normalized_name, ri.canonical_key, ri.canonical_display_name, ri.category, ri.quantity, ri.unit, ri.unit_price, ri.total_price, ri.line_index
+         FROM receipt_items ri
+         INNER JOIN receipts r ON r.id = ri.receipt_id
+         ${itemWhere}
+         ORDER BY r.purchased_at DESC, ri.line_index ASC`,
+        params
+      ),
+    ]);
+
+    return {
+      stores: storeRows.map((r) => ({
+        id: r.id,
+        cnpj: r.cnpj,
+        name: r.name,
+        shortName: r.short_name,
+      })),
+      receipts: receiptRows.map((r) => ({
+        id: r.id,
+        accessKey: r.access_key,
+        storeId: r.store_id,
+        purchasedAt: r.purchased_at,
+        subtotalAmount: r.subtotal_amount,
+        discountAmount: r.discount_amount,
+        totalAmount: r.total_amount,
+        itemCount: r.item_count,
+        source: r.source,
+        extractionMode: r.extraction_mode,
+      })),
+      items: itemRows.map((r) => ({
+        id: r.id,
+        receiptId: r.receipt_id,
+        rawName: r.raw_name,
+        cleanName: r.clean_name,
+        normalizedName: r.normalized_name,
+        canonicalKey: r.canonical_key,
+        canonicalDisplayName: r.canonical_display_name,
+        category: r.category,
+        quantity: r.quantity,
+        unit: r.unit,
+        unitPrice: r.unit_price,
+        totalPrice: r.total_price,
+        lineIndex: r.line_index,
+      })),
+    };
+  }
+
   async findReceiptByAccessKey(accessKey: string): Promise<Receipt | null> {
     const db = await getSqliteDb();
     const row = await db.getFirstAsync<{
@@ -342,19 +1048,21 @@ export class SqliteReceiptRepository implements IReceiptRepository {
     items: ReceiptItem[]
   ): Promise<void> {
     const now = new Date().toISOString();
+    const yearMonth = extractYearMonthFromIso(receipt.purchasedAt);
     await runInTransaction(async (db) => {
       await db.runAsync(
         "INSERT OR IGNORE INTO stores (id, cnpj, name, short_name, created_at) VALUES (?, ?, ?, ?, ?)",
         [store.id, store.cnpj, store.name, store.shortName, now]
       );
       await db.runAsync(
-        "INSERT INTO receipts (id, access_key, store_id, purchased_at, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO receipts (id, access_key, store_id, purchased_at, purchased_year_month, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
-          receipt.id, receipt.accessKey, receipt.storeId, receipt.purchasedAt,
+          receipt.id, receipt.accessKey, receipt.storeId, receipt.purchasedAt, yearMonth,
           receipt.subtotalAmount, receipt.discountAmount, receipt.totalAmount,
           receipt.itemCount, receipt.source, receipt.extractionMode, now,
         ]
       );
+      await upsertReceiptPeriodSummary(db, yearMonth, receipt.totalAmount, now);
       for (const it of items) {
         await db.runAsync(
           "INSERT INTO receipt_items (id, receipt_id, raw_name, clean_name, normalized_name, canonical_key, canonical_display_name, category, quantity, unit, unit_price, total_price, line_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

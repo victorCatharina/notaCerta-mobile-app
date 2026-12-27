@@ -9,17 +9,28 @@ import React, {
 } from "react";
 import { AppState, AppStateStatus } from "react-native";
 import {
+  AvailablePeriod,
   buildPendingExtractionId,
   CategoryName,
   createRequestId,
   ExtractNfceMeta,
   extractNfceFromQr,
+  extractYearMonthFromIso,
   maskAccessKey,
   normalizeProductName,
+  PaginatedReceiptItemsResult,
+  PaginatedReceiptsResult,
   PendingExtraction,
+  PeriodDashboardData,
+  PeriodExportData,
+  PeriodFilter,
   Receipt,
   ReceiptDraft,
   ReceiptItem,
+  ReceiptPageQuery,
+  reconcileSelectedPeriod,
+  resolveDefaultPeriod,
+  resolveNextPeriodAfterSave,
   resolvePendingStatusFromErrorCode,
   sanitizeSefazUrl,
   ShoppingListItem,
@@ -55,6 +66,17 @@ interface DataContextValue extends ReceiptSnapshot {
   shoppingList: ShoppingListItem[];
   pendingQueue: PendingExtraction[];
   pendingSyncCount: number;
+  availablePeriods: AvailablePeriod[];
+  selectedPeriod: PeriodFilter;
+  setSelectedPeriod: (period: PeriodFilter) => void;
+  dashboardData: PeriodDashboardData;
+  isDashboardLoading: boolean;
+  dataVersion: number;
+  getReceiptsPage: (query: ReceiptPageQuery) => Promise<PaginatedReceiptsResult>;
+  getReceiptItemsPage: (
+    query: ReceiptPageQuery
+  ) => Promise<PaginatedReceiptItemsResult>;
+  getExportDataByPeriod: (period: PeriodFilter) => Promise<PeriodExportData>;
   isLoading: boolean;
   initError: string | null;
   retryInit: () => Promise<void>;
@@ -96,20 +118,76 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const [shoppingList, setShoppingList] = useState<ShoppingListItem[]>([]);
   const [pendingQueue, setPendingQueue] = useState<PendingExtraction[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [availablePeriods, setAvailablePeriods] = useState<AvailablePeriod[]>([]);
+  const [selectedPeriod, setSelectedPeriod] = useState<PeriodFilter>("all");
+  const [dashboardData, setDashboardData] = useState<PeriodDashboardData>({
+    summary: { totalAmount: 0, receiptCount: 0, itemCount: 0, averageTicket: 0 },
+    categories: [],
+    recentReceipts: [],
+  });
+  const [isDashboardLoading, setIsDashboardLoading] = useState(true);
+  const [dataVersion, setDataVersion] = useState(0);
+  const hasInitializedPeriodRef = useRef(false);
   const syncingRef = useRef(false);
 
   const refresh = useCallback(async () => {
-    const [recSnap, sl, queue, syncQueue] = await Promise.all([
+    const [recSnap, periods, sl, queue, syncQueue] = await Promise.all([
       repos.receiptRepo.getSnapshot(),
+      repos.receiptRepo.getAvailablePeriods(),
       repos.shoppingListRepo.getAll(),
       repos.offlineQueueRepo.getAll(),
       repos.syncQueueRepo.getAll(),
     ]);
     setSnapshot(recSnap);
+    setAvailablePeriods(periods);
+    setSelectedPeriod((prev) => {
+      if (!hasInitializedPeriodRef.current) {
+        hasInitializedPeriodRef.current = true;
+        return resolveDefaultPeriod(periods);
+      }
+      return reconcileSelectedPeriod(prev, periods);
+    });
     setShoppingList(sl);
     setPendingQueue(queue);
     setPendingSyncCount(syncQueue.length);
+    setDataVersion((v) => v + 1);
   }, [repos]);
+
+  useEffect(() => {
+    if (isLoading) return;
+    let cancelled = false;
+    setIsDashboardLoading(true);
+    void repos.receiptRepo
+      .getDashboardByPeriod(selectedPeriod, 4)
+      .then((data) => {
+        if (!cancelled) {
+          setDashboardData(data);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsDashboardLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isLoading, repos, selectedPeriod, dataVersion]);
+
+  const getReceiptsPage = useCallback(
+    (query: ReceiptPageQuery) => repos.receiptRepo.getReceiptsPage(query),
+    [repos]
+  );
+
+  const getReceiptItemsPage = useCallback(
+    (query: ReceiptPageQuery) => repos.receiptRepo.getReceiptItemsPage(query),
+    [repos]
+  );
+
+  const getExportDataByPeriod = useCallback(
+    (period: PeriodFilter) => repos.receiptRepo.getExportDataByPeriod(period),
+    [repos]
+  );
 
   const initializeRepositories = useCallback(async () => {
     setIsLoading(true);
@@ -579,6 +657,10 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         }
       }
       await refresh();
+      const savedYearMonth = extractYearMonthFromIso(receipt.purchasedAt);
+      setSelectedPeriod((prev) =>
+        resolveNextPeriodAfterSave(prev, savedYearMonth)
+      );
       return receiptId;
     },
     [cloudSync, enqueueSyncFailure, identity, refresh, repos, snapshot.stores]
@@ -680,6 +762,15 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         shoppingList,
         pendingQueue,
         pendingSyncCount,
+        availablePeriods,
+        selectedPeriod,
+        setSelectedPeriod,
+        dashboardData,
+        isDashboardLoading,
+        dataVersion,
+        getReceiptsPage,
+        getReceiptItemsPage,
+        getExportDataByPeriod,
         isLoading,
         initError,
         retryInit: initializeRepositories,

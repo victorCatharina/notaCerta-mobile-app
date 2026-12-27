@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS receipts (
   access_key TEXT NOT NULL UNIQUE,
   store_id TEXT NOT NULL,
   purchased_at TEXT NOT NULL,
+  purchased_year_month TEXT NOT NULL DEFAULT '',
   subtotal_amount REAL NOT NULL DEFAULT 0,
   discount_amount REAL NOT NULL DEFAULT 0,
   total_amount REAL NOT NULL,
@@ -22,6 +23,15 @@ CREATE TABLE IF NOT EXISTS receipts (
   extraction_mode TEXT NOT NULL DEFAULT 'manual',
   created_at TEXT NOT NULL,
   FOREIGN KEY (store_id) REFERENCES stores(id)
+);
+
+CREATE TABLE IF NOT EXISTS receipt_period_summaries (
+  year_month TEXT PRIMARY KEY,
+  year INTEGER NOT NULL,
+  month INTEGER NOT NULL,
+  receipt_count INTEGER NOT NULL DEFAULT 0,
+  total_amount REAL NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS canonical_products (
@@ -86,8 +96,15 @@ CREATE TABLE IF NOT EXISTS pending_cloud_sync (
 );
 
 CREATE INDEX IF NOT EXISTS idx_receipts_access_key ON receipts(access_key);
+CREATE INDEX IF NOT EXISTS idx_receipts_purchased_at ON receipts(purchased_at DESC);
+CREATE INDEX IF NOT EXISTS idx_receipt_period_summaries_ym ON receipt_period_summaries(year DESC, month DESC);
 CREATE INDEX IF NOT EXISTS idx_items_receipt ON receipt_items(receipt_id);
+CREATE INDEX IF NOT EXISTS idx_items_receipt_category ON receipt_items(receipt_id, category);
 CREATE INDEX IF NOT EXISTS idx_items_canonical ON receipt_items(canonical_key);
 CREATE INDEX IF NOT EXISTS idx_pending_extractions_access_key ON pending_extractions(access_key);
 CREATE INDEX IF NOT EXISTS idx_pending_cloud_sync_updated ON pending_cloud_sync(updated_at);
+`;
+
+export const SQLITE_PERIOD_INDEXES_DDL = `
+CREATE INDEX IF NOT EXISTS idx_receipts_ym_purchased_at ON receipts(purchased_year_month, purchased_at DESC);
 `;
