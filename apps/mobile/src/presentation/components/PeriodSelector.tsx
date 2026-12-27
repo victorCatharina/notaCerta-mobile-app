@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Modal,
   Pressable,
@@ -72,21 +72,26 @@ export function PeriodPickerModal({
     return { receiptCount, totalAmount };
   }, [periods]);
 
-  const [activeYear, setActiveYear] = useState<number | null>(null);
+  const [selectedYearOverride, setSelectedYearOverride] = useState<number | null>(
+    null
+  );
 
-  useEffect(() => {
-    if (!visible) return;
-    if (grouped.length === 0) {
-      setActiveYear(null);
-      return;
-    }
+  const defaultYear = useMemo(() => {
+    if (grouped.length === 0) return null;
     const parsed = selectedPeriod !== "all" ? parseYearMonth(selectedPeriod) : null;
     if (parsed && grouped.some((g) => g.year === parsed.year)) {
-      setActiveYear(parsed.year);
-      return;
+      return parsed.year;
     }
-    setActiveYear(grouped[0]!.year);
-  }, [visible, selectedPeriod, grouped]);
+    return grouped[0]!.year;
+  }, [grouped, selectedPeriod]);
+
+  const activeYear =
+    selectedYearOverride != null &&
+    grouped.some((g) => g.year === selectedYearOverride)
+      ? selectedYearOverride
+      : defaultYear;
+
+  const setActiveYear = (year: number) => setSelectedYearOverride(year);
 
   const activeGroup = useMemo(() => {
     if (grouped.length === 0) return null;
@@ -94,6 +99,7 @@ export function PeriodPickerModal({
   }, [grouped, activeYear]);
 
   const handleSelect = (period: PeriodFilter) => {
+    setSelectedYearOverride(null);
     onSelect(period);
     onClose();
   };

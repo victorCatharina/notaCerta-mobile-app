@@ -106,7 +106,6 @@ export default function ReceiptsHistoryScreen() {
 
   useEffect(() => {
     const seq = ++requestSeqRef.current;
-    setIsFetching(true);
 
     const baseQuery = {
       period: selectedPeriod,
@@ -116,12 +115,18 @@ export default function ReceiptsHistoryScreen() {
       offset: 0,
     };
 
-    void Promise.all([
-      getReceiptsPage(baseQuery),
-      getReceiptItemsPage(baseQuery),
-    ])
-      .then(([receiptsRes, itemsRes]) => {
-        if (seq !== requestSeqRef.current) return;
+    void Promise.resolve()
+      .then(() => {
+        if (seq !== requestSeqRef.current) return null;
+        setIsFetching(true);
+        return Promise.all([
+          getReceiptsPage(baseQuery),
+          getReceiptItemsPage(baseQuery),
+        ]);
+      })
+      .then((res) => {
+        if (!res || seq !== requestSeqRef.current) return;
+        const [receiptsRes, itemsRes] = res;
         setPagedReceipts(receiptsRes.receipts);
         setReceiptPreviewItems(receiptsRes.items);
         setReceiptsTotalCount(receiptsRes.totalCount);

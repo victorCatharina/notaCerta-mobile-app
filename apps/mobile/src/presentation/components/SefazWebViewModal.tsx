@@ -156,7 +156,9 @@ export function SefazWebViewModal({
   const wasPromotedRef = useRef(false);
   const promoteReasonRef = useRef<"captcha" | "slow" | null>(null);
   const onCompleteRef = useRef(onComplete);
-  onCompleteRef.current = onComplete;
+  useEffect(() => {
+    onCompleteRef.current = onComplete;
+  }, [onComplete]);
 
   const [mode, setMode] = useState<"hidden" | "visible">("hidden");
   const [statusReason, setStatusReason] = useState<"loading" | "captcha" | "slow">(
@@ -182,16 +184,20 @@ export function SefazWebViewModal({
   useEffect(() => {
     if (!session) return;
 
+    let cancelled = false;
     settledRef.current = false;
     wasPromotedRef.current = Boolean(session.initialVisible);
     promoteReasonRef.current = session.initialReason ?? null;
-    setMode(session.initialVisible ? "visible" : "hidden");
-    setStatusReason(session.initialReason ?? "loading");
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      setMode(session.initialVisible ? "visible" : "hidden");
+      setStatusReason(session.initialReason ?? "loading");
+    });
 
     const promoteTimer = session.initialVisible
       ? null
       : setTimeout(() => {
-          if (settledRef.current) return;
+          if (cancelled || settledRef.current) return;
           wasPromotedRef.current = true;
           if (!promoteReasonRef.current) {
             promoteReasonRef.current = "slow";
@@ -209,6 +215,7 @@ export function SefazWebViewModal({
     }, HARD_TIMEOUT_MS);
 
     return () => {
+      cancelled = true;
       if (promoteTimer) clearTimeout(promoteTimer);
       clearTimeout(hardTimer);
     };
