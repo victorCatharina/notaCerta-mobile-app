@@ -1,6 +1,9 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
+  ActivityIndicator,
+  Alert,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -9,8 +12,16 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { Check, ChevronLeft, Sparkles, X } from "lucide-react-native";
-import { CATEGORIES, CategoryName, ReceiptItem } from "@notacerta/shared";
+import { Check, ChevronLeft, Scale, Sparkles, Trash2, X } from "lucide-react-native";
+import {
+  CATEGORIES,
+  CategoryName,
+  formatGeoScopeNotice,
+  ReceiptItem,
+  ReceiptXrayDTO,
+  XrayStatus,
+} from "@notacerta/shared";
+import { useAuth } from "../../application/AuthContext";
 import { useAppData } from "../../application/DataContext";
 import { Card } from "../../presentation/components/Card";
 import { CategoryBadge } from "../../presentation/components/CategoryBadge";
@@ -20,11 +31,73 @@ import { formatCurrency, formatDateTime } from "../../presentation/utils/format"
 export default function ReceiptDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
-  const { receipts, stores, items, updateItemCategory } = useAppData();
+  const { identity } = useAuth();
+  const {
+    receipts,
+    stores,
+    items,
+    geoFilter,
+    getReceiptXray,
+    updateItemCategory,
+    deleteReceipt,
+  } = useAppData();
   const [editingItem, setEditingItem] = useState<ReceiptItem | null>(null);
+  const [xray, setXray] = useState<ReceiptXrayDTO | null>(null);
+  const [xrayLoading, setXrayLoading] = useState(false);
 
   const receipt = receipts.find((r) => r.id === id);
   const store = receipt ? stores.find((s) => s.id === receipt.storeId) : undefined;
+
+  useEffect(() => {
+    const canFetch = Boolean(
+      identity && receipt && receipt.accessKey.replace(/\D/g, "").length === 44
+    );
+    if (!canFetch || !receipt) {
+      return;
+    }
+    let cancelled = false;
+    void Promise.resolve()
+      .then(() => {
+        if (cancelled) return null;
+        setXrayLoading(true);
+        return getReceiptXray(receipt.accessKey);
+      })
+      .then((res) => {
+        if (!cancelled) setXray(res);
+      })
+      .catch(() => {
+        if (!cancelled) setXray(null);
+      })
+      .finally(() => {
+        if (!cancelled) setXrayLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [getReceiptXray, identity, receipt]);
+
+  const activeXray =
+    identity && receipt && receipt.accessKey.replace(/\D/g, "").length === 44
+      ? xray
+      : null;
+
+  const xrayByCanonical = useMemo(() => {
+    const map = new Map<string, ReceiptXrayDTO["items"][number]>();
+    for (const xi of activeXray?.items ?? []) {
+      map.set(`${xi.canonicalKey}::${xi.unit}`, xi);
+    }
+    return map;
+  }, [activeXray]);
+
+  const xrayScopeNotice = useMemo(() => {
+    if (!activeXray) return null;
+    return formatGeoScopeNotice(
+      activeXray.scopeApplied,
+      geoFilter.radiusKm,
+      geoFilter.city,
+      geoFilter.uf
+    );
+  }, [activeXray, geoFilter.city, geoFilter.radiusKm, geoFilter.uf]);
 
   const receiptItems = useMemo(
     () => items.filter((it) => it.receiptId === id),
@@ -52,6 +125,38 @@ export default function ReceiptDetailScreen() {
     );
   }
 
+  const handleDelete = () => {
+    if (!receipt) return;
+    const executeDelete = async () => {
+      await deleteReceipt(receipt.id);
+      router.back();
+    };
+    if (Platform.OS === "web") {
+      if (
+        window.confirm(
+          "Excluir esta nota fiscal? Ela será removida do seu histórico local e sincronizada com a nuvem."
+        )
+      ) {
+        void executeDelete();
+      }
+      return;
+    }
+    Alert.alert(
+      "Excluir nota fiscal?",
+      "Ela será removida do seu histórico local e sincronizada com a nuvem.",
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Excluir",
+          style: "destructive",
+          onPress: () => {
+            void executeDelete();
+          },
+        },
+      ]
+    );
+  };
+
   return (
     <SafeAreaView style={styles.safeArea} edges={["top", "bottom"]}>
       <View style={styles.header}>
@@ -59,8 +164,19 @@ export default function ReceiptDetailScreen() {
           <ChevronLeft color={tokens.colors.text.primary} size={22} />
           <Text style={styles.title}>Detalhes da Nota</Text>
         </Pressable>
-        <View style={styles.validatedPill}>
-          <Text style={styles.validatedText}>Salva</Text>
+        <View style={styles.headerRight}>
+          <View style={styles.validatedPill}>
+            <Text style={styles.validatedText}>Salva</Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Excluir nota"
+            hitSlop={8}
+            onPress={handleDelete}
+            style={styles.deleteBtn}
+          >
+            <Trash2 color={tokens.colors.semantic.danger} size={16} />
+          </Pressable>
         </View>
       </View>
 
@@ -77,6 +193,40 @@ export default function ReceiptDetailScreen() {
           </View>
         </Card>
 
+        {identity && (
+          <Card style={styles.xrayCard}>
+            <View style={styles.xrayHeader}>
+              <View style={styles.xrayTitleRow}>
+                <Scale color={tokens.colors.brand.primary} size={16} />
+                <Text style={styles.xrayTitle}>Raio-X da Compra</Text>
+              </View>
+              {activeXray && activeXray.potentialSavingsTotal > 0 && (
+                <View style={styles.xraySavingPill}>
+                  <Text style={styles.xraySavingText}>
+                    Economia pot.: {formatCurrency(activeXray.potentialSavingsTotal)}
+                  </Text>
+                </View>
+              )}
+            </View>
+            {xrayLoading ? (
+              <ActivityIndicator size="small" color={tokens.colors.brand.primary} />
+            ) : !activeXray || activeXray.scopeApplied === "none" ? (
+              <Text style={styles.xrayMeta}>
+                Ainda não há preços comunitários na janela de ±7 dias desta compra para comparar.
+              </Text>
+            ) : (
+              <>
+                {xrayScopeNotice && (
+                  <Text style={styles.xrayNotice}>{xrayScopeNotice}</Text>
+                )}
+                <Text style={styles.xrayMeta}>
+                  Comparação com preços médios da região (±7 dias da data da nota).
+                </Text>
+              </>
+            )}
+          </Card>
+        )}
+
         <View style={styles.infoBanner}>
           <Sparkles color={tokens.colors.brand.primary} size={16} />
           <Text style={styles.infoBannerText}>
@@ -87,6 +237,33 @@ export default function ReceiptDetailScreen() {
         <View style={styles.itemsList}>
           {receiptItems.map((it) => {
             const isRepeated = (nameCounts.get(it.normalizedName) ?? 0) > 1;
+            const xrayItem = xrayByCanonical.get(`${it.canonicalKey}::${it.unit}`);
+            const xrayBadge: Record<
+              XrayStatus,
+              { label: string; bg: string; color: string }
+            > = {
+              good_deal: {
+                label: "Bom negócio",
+                bg: tokens.colors.semantic.successSoft,
+                color: tokens.colors.semantic.success,
+              },
+              average: {
+                label: "Na média",
+                bg: "#F1F5F9",
+                color: tokens.colors.text.secondary,
+              },
+              expensive: {
+                label: "Acima da região",
+                bg: tokens.colors.semantic.dangerSoft,
+                color: tokens.colors.semantic.danger,
+              },
+              no_data: {
+                label: "Sem ref.",
+                bg: "#F1F5F9",
+                color: tokens.colors.text.muted,
+              },
+            };
+            const badge = xrayItem ? xrayBadge[xrayItem.status] : null;
             return (
               <Card key={it.id} style={styles.itemCard}>
                 <View style={styles.itemTop}>
@@ -110,7 +287,23 @@ export default function ReceiptDetailScreen() {
                       <Text style={styles.groupedText}>Repetido na nota</Text>
                     </View>
                   )}
+                  {badge && xrayItem?.status !== "no_data" && (
+                    <View style={[styles.groupedPill, { backgroundColor: badge.bg }]}>
+                      <Text style={[styles.groupedText, { color: badge.color }]}>
+                        {badge.label}
+                      </Text>
+                    </View>
+                  )}
                 </View>
+                {xrayItem &&
+                  xrayItem.status === "expensive" &&
+                  xrayItem.regionMinPrice != null && (
+                    <Text style={styles.xrayHint}>
+                      Menor na região: {formatCurrency(xrayItem.regionMinPrice)}/
+                      {xrayItem.unit.toLowerCase()}
+                      {xrayItem.bestStoreName ? ` (${xrayItem.bestStoreName})` : ""}
+                    </Text>
+                  )}
               </Card>
             );
           })}
@@ -178,6 +371,15 @@ const styles = StyleSheet.create({
   backFallback: { backgroundColor: tokens.colors.brand.primary, paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10 },
   backFallbackText: { color: "#FFFFFF", fontWeight: "700" },
   header: { paddingHorizontal: 16, paddingVertical: 10, flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  headerRight: { flexDirection: "row", alignItems: "center", gap: 8 },
+  deleteBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: tokens.colors.semantic.dangerSoft,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   backRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   title: { fontSize: 18, fontWeight: "800", color: tokens.colors.text.primary },
   validatedPill: { backgroundColor: tokens.colors.semantic.successSoft, borderRadius: tokens.radius.full, paddingHorizontal: 10, paddingVertical: 4 },
@@ -203,9 +405,18 @@ const styles = StyleSheet.create({
   itemName: { fontSize: 12.5, fontWeight: "700", color: tokens.colors.text.primary },
   itemSub: { fontSize: 11, color: tokens.colors.text.secondary },
   itemTotal: { fontSize: 13.5, fontWeight: "700", color: tokens.colors.text.primary },
-  tagsRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  tagsRow: { flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" },
   groupedPill: { backgroundColor: "#F1F5F9", borderRadius: tokens.radius.full, paddingHorizontal: 8, paddingVertical: 3 },
   groupedText: { fontSize: 10.5, fontWeight: "600", color: tokens.colors.text.secondary },
+  xrayCard: { gap: 6, borderColor: tokens.colors.brand.border },
+  xrayHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 },
+  xrayTitleRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  xrayTitle: { fontSize: 13.5, fontWeight: "700", color: tokens.colors.text.primary },
+  xraySavingPill: { backgroundColor: tokens.colors.semantic.warningSoft, borderRadius: tokens.radius.full, paddingHorizontal: 8, paddingVertical: 3 },
+  xraySavingText: { fontSize: 10.5, fontWeight: "700", color: "#92400E" },
+  xrayNotice: { fontSize: 11, fontWeight: "600", color: "#92400E" },
+  xrayMeta: { fontSize: 11.5, color: tokens.colors.text.secondary, lineHeight: 16 },
+  xrayHint: { fontSize: 11, fontWeight: "600", color: tokens.colors.semantic.danger },
   modalBackdrop: { flex: 1, backgroundColor: "rgba(17, 28, 23, 0.55)", justifyContent: "flex-end" },
   modalCard: { backgroundColor: tokens.colors.bg.surface, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, gap: 12 },
   modalHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },

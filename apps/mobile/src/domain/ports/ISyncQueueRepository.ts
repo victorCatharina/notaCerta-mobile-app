@@ -1,4 +1,9 @@
-export type PendingSyncEntityType = "receipt" | "shopping_item";
+export type PendingSyncEntityType =
+  | "receipt"
+  | "shopping_item"
+  | "delete_receipt"
+  | "community_ingest"
+  | "preferences";
 
 export interface PendingCloudSyncItem {
   id: string;

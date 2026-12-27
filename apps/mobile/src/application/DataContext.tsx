@@ -11,13 +11,26 @@ import { AppState, AppStateStatus } from "react-native";
 import {
   AvailablePeriod,
   buildPendingExtractionId,
+  CatalogMergeSuggestionInput,
   CategoryName,
+  CommunityBestOfferDTO,
+  CommunityCatalogItemDTO,
+  CommunityPriceComparisonDTO,
+  CommunityStoreSummary,
+  ContributionImpactDTO,
   createRequestId,
+  DEFAULT_USER_PRIVACY_PREFERENCES,
   ExtractNfceMeta,
   extractNfceFromQr,
   extractYearMonthFromIso,
+  GeoFilterParams,
+  IngestCommunityPricesRequest,
   maskAccessKey,
+  NearbyPromotionDTO,
+  NearbyStoreDTO,
   normalizeProductName,
+  OcrLabelRequest,
+  OcrLabelResponse,
   PaginatedReceiptItemsResult,
   PaginatedReceiptsResult,
   PendingExtraction,
@@ -28,6 +41,7 @@ import {
   ReceiptDraft,
   ReceiptItem,
   ReceiptPageQuery,
+  ReceiptXrayDTO,
   reconcileSelectedPeriod,
   resolveDefaultPeriod,
   resolveNextPeriodAfterSave,
@@ -35,12 +49,22 @@ import {
   sanitizeSefazUrl,
   ShoppingListItem,
   Store,
+  SubmitCommunityReportRequest,
+  SubmitCommunityReportResponse,
   UnitType,
+  UserPrivacyPreferences,
+  VoteObservationResultDTO,
+  VoteType,
 } from "@notacerta/shared";
 import { ReceiptSnapshot } from "../domain/ports/IReceiptRepository";
 import { PendingCloudSyncItem } from "../domain/ports/ISyncQueueRepository";
+import {
+  getCurrentCoordinates,
+  UserCoordinates,
+} from "../infrastructure/location/userLocationService";
 import { fetchSefazHtmlDirect } from "../infrastructure/sefaz/sefazDirectFetcher";
 import { createRepositories } from "../infrastructure/sqlite/sqliteRepositories";
+import { SupabaseCommunityGateway } from "../infrastructure/supabase/supabaseCommunityGateway";
 import {
   DemoOfflineNfceGateway,
   NfceGatewayError,
@@ -66,6 +90,15 @@ interface DataContextValue extends ReceiptSnapshot {
   shoppingList: ShoppingListItem[];
   pendingQueue: PendingExtraction[];
   pendingSyncCount: number;
+  preferences: UserPrivacyPreferences;
+  contributionImpact: ContributionImpactDTO;
+  favoriteStores: CommunityStoreSummary[];
+  isPullSyncing: boolean;
+  lastSyncedAt: string | null;
+  userCoords: UserCoordinates | null;
+  geoFilter: GeoFilterParams;
+  nearbyPromotions: NearbyPromotionDTO[];
+  isPromotionsLoading: boolean;
   availablePeriods: AvailablePeriod[];
   selectedPeriod: PeriodFilter;
   setSelectedPeriod: (period: PeriodFilter) => void;
@@ -81,12 +114,46 @@ interface DataContextValue extends ReceiptSnapshot {
   initError: string | null;
   retryInit: () => Promise<void>;
   retryPendingCloudSync: () => Promise<void>;
+  pullCloudReceipts: (
+    forceFull?: boolean
+  ) => Promise<{ applied: number; deleted: number }>;
+  updatePreferences: (patch: Partial<UserPrivacyPreferences>) => Promise<void>;
+  refreshCommunityProfile: () => Promise<void>;
+  requestUserLocation: () => Promise<UserCoordinates | null>;
+  refreshNearbyPromotions: (
+    category?: CategoryName | null
+  ) => Promise<NearbyPromotionDTO[]>;
+  compareCommunityProduct: (
+    canonicalKey: string,
+    options?: { variantKey?: string | null; level?: "canonical" | "variant" }
+  ) => Promise<CommunityPriceComparisonDTO | null>;
+  getCommunityCatalog: (
+    search?: string,
+    limit?: number
+  ) => Promise<CommunityCatalogItemDTO[]>;
+  getCommunityBestOffersForList: (
+    canonicalKeys: string[]
+  ) => Promise<CommunityBestOfferDTO[]>;
+  getReceiptXray: (accessKey: string) => Promise<ReceiptXrayDTO | null>;
+  getNearbyStores: (search?: string) => Promise<NearbyStoreDTO[]>;
+  ocrPriceLabel: (payload: OcrLabelRequest) => Promise<OcrLabelResponse>;
+  submitCommunityPriceReport: (
+    payload: SubmitCommunityReportRequest
+  ) => Promise<SubmitCommunityReportResponse>;
+  votePriceObservation: (
+    observationId: number,
+    voteType: VoteType
+  ) => Promise<VoteObservationResultDTO>;
+  suggestCatalogMerge: (input: CatalogMergeSuggestionInput) => Promise<number>;
+  toggleFavoriteStore: (store: CommunityStoreSummary) => Promise<void>;
+  searchCommunityStores: (query: string) => Promise<CommunityStoreSummary[]>;
   extractToDraft: (
     qrPayload: string,
     source?: "qrcode" | "manual",
     forceRefresh?: boolean
   ) => Promise<ExtractPayloadOutcome>;
   confirmAndSaveDraft: (draft: ReceiptDraft, extractionMode: Receipt["extractionMode"]) => Promise<string>;
+  deleteReceipt: (receiptId: string) => Promise<void>;
   retryPendingItem: (pendingId: string) => Promise<ExtractPayloadOutcome>;
   dismissPendingItem: (pendingId: string) => Promise<void>;
   dismissAllPendingItems: () => Promise<void>;
@@ -103,6 +170,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const sefazWebView = useSefazWebView();
   const repos = useMemo(() => createRepositories(), []);
   const cloudSync = useMemo(() => new SupabaseSyncAdapter(), []);
+  const communityGateway = useMemo(() => new SupabaseCommunityGateway(), []);
   const remoteGateway = useMemo(() => new SupabaseNfceGateway(), []);
   const demoGateway = useMemo(() => new DemoOfflineNfceGateway(), []);
 
@@ -118,6 +186,25 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const [shoppingList, setShoppingList] = useState<ShoppingListItem[]>([]);
   const [pendingQueue, setPendingQueue] = useState<PendingExtraction[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [preferences, setPreferences] = useState<UserPrivacyPreferences>(
+    DEFAULT_USER_PRIVACY_PREFERENCES
+  );
+  const [contributionImpact, setContributionImpact] =
+    useState<ContributionImpactDTO>({
+      nfceObservationsCount: 0,
+      manualReportsCount: 0,
+      totalConfirmationsReceived: 0,
+    });
+  const [favoriteStores, setFavoriteStores] = useState<CommunityStoreSummary[]>(
+    []
+  );
+  const [isPullSyncing, setIsPullSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [userCoords, setUserCoords] = useState<UserCoordinates | null>(null);
+  const [nearbyPromotions, setNearbyPromotions] = useState<NearbyPromotionDTO[]>(
+    []
+  );
+  const [isPromotionsLoading, setIsPromotionsLoading] = useState(false);
   const [availablePeriods, setAvailablePeriods] = useState<AvailablePeriod[]>([]);
   const [selectedPeriod, setSelectedPeriod] = useState<PeriodFilter>("all");
   const [dashboardData, setDashboardData] = useState<PeriodDashboardData>({
@@ -129,6 +216,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const [dataVersion, setDataVersion] = useState(0);
   const hasInitializedPeriodRef = useRef(false);
   const syncingRef = useRef(false);
+  const initialPulledUserRef = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     const [recSnap, periods, sl, queue, syncQueue] = await Promise.all([
@@ -156,19 +244,23 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (isLoading) return;
     let cancelled = false;
-    setIsDashboardLoading(true);
-    void repos.receiptRepo
-      .getDashboardByPeriod(selectedPeriod, 4)
-      .then((data) => {
+    void Promise.resolve().then(async () => {
+      if (cancelled) return;
+      setIsDashboardLoading(true);
+      try {
+        const data = await repos.receiptRepo.getDashboardByPeriod(
+          selectedPeriod,
+          4
+        );
         if (!cancelled) {
           setDashboardData(data);
         }
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) {
           setIsDashboardLoading(false);
         }
-      });
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -197,6 +289,25 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       await repos.shoppingListRepo.init();
       await repos.offlineQueueRepo.init();
       await repos.syncQueueRepo.init();
+      await repos.metadataRepo.init();
+      const [storedPrefsRaw, storedLastSync] = await Promise.all([
+        repos.metadataRepo.get("user_preferences"),
+        repos.metadataRepo.get("last_pulled_at"),
+      ]);
+      if (storedPrefsRaw) {
+        try {
+          const parsed = JSON.parse(storedPrefsRaw) as Partial<UserPrivacyPreferences>;
+          setPreferences({
+            ...DEFAULT_USER_PRIVACY_PREFERENCES,
+            ...parsed,
+          });
+        } catch {
+          // ignore corrupted metadata
+        }
+      }
+      if (storedLastSync) {
+        setLastSyncedAt(storedLastSync);
+      }
       await refresh();
     } catch (err) {
       const msg =
@@ -215,7 +326,15 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   }, [repos, refresh]);
 
   useEffect(() => {
-    void initializeRepositories();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void initializeRepositories();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [initializeRepositories]);
 
   const retryPendingCloudSync = useCallback(async () => {
@@ -235,6 +354,21 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
               payload.receipt,
               payload.items
             );
+          } else if (entry.entityType === "delete_receipt") {
+            const payload = JSON.parse(entry.payloadJson) as {
+              accessKey: string;
+            };
+            await cloudSync.deleteReceipt(payload.accessKey);
+          } else if (entry.entityType === "community_ingest") {
+            const payload = JSON.parse(
+              entry.payloadJson
+            ) as IngestCommunityPricesRequest;
+            await cloudSync.ingestCommunityPrices(payload);
+          } else if (entry.entityType === "preferences") {
+            const payload = JSON.parse(
+              entry.payloadJson
+            ) as UserPrivacyPreferences;
+            await cloudSync.updateUserPreferences(identity.userId, payload);
           } else {
             const payload = JSON.parse(entry.payloadJson) as ShoppingListItem;
             await cloudSync.syncShoppingItem(identity.userId, payload);
@@ -599,6 +733,107 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     [repos]
   );
 
+  const refreshCommunityProfile = useCallback(async () => {
+    if (!identity) return;
+    try {
+      const [remotePrefs, impact, favs] = await Promise.all([
+        cloudSync.getUserPreferences(identity.userId),
+        cloudSync.getMyContributionImpact().catch(() => null),
+        cloudSync.getFavoriteStores(identity.userId).catch(() => null),
+      ]);
+      setPreferences(remotePrefs);
+      await repos.metadataRepo.set(
+        "user_preferences",
+        JSON.stringify(remotePrefs)
+      );
+      if (impact) setContributionImpact(impact);
+      if (favs) setFavoriteStores(favs);
+    } catch (err) {
+      telemetry.captureException(err, {
+        area: "community_profile",
+        severity: "warn",
+      });
+    }
+  }, [cloudSync, identity, repos]);
+
+  const pullCloudReceipts = useCallback(
+    async (forceFull = false): Promise<{ applied: number; deleted: number }> => {
+      if (!identity) return { applied: 0, deleted: 0 };
+      setIsPullSyncing(true);
+      try {
+        const since = forceFull
+          ? null
+          : await repos.metadataRepo.get("last_pulled_at");
+        const pulled = await cloudSync.pullReceiptsSince(since);
+        const result = await repos.receiptRepo.applyPulledReceipts(
+          pulled.receipts
+        );
+        await repos.metadataRepo.set("last_pulled_at", pulled.serverTime);
+        setLastSyncedAt(pulled.serverTime);
+        if (result.applied > 0 || result.deleted > 0) {
+          await refresh();
+        }
+        return result;
+      } finally {
+        setIsPullSyncing(false);
+      }
+    },
+    [cloudSync, identity, refresh, repos]
+  );
+
+  useEffect(() => {
+    if (!identity || isLoading) return;
+    if (initialPulledUserRef.current === identity.userId) return;
+    initialPulledUserRef.current = identity.userId;
+    void refreshCommunityProfile();
+    void pullCloudReceipts(false).catch((err) => {
+      telemetry.captureException(err, {
+        area: "pull_sync",
+        severity: "warn",
+      });
+    });
+  }, [identity, isLoading, pullCloudReceipts, refreshCommunityProfile]);
+
+  const updatePreferences = useCallback(
+    async (patch: Partial<UserPrivacyPreferences>) => {
+      const next: UserPrivacyPreferences = { ...preferences, ...patch };
+      setPreferences(next);
+      await repos.metadataRepo.set("user_preferences", JSON.stringify(next));
+      if (identity) {
+        try {
+          await cloudSync.updateUserPreferences(identity.userId, next);
+        } catch (err) {
+          await enqueueSyncFailure("preferences", identity.userId, next, err);
+          await refresh();
+        }
+      }
+    },
+    [cloudSync, enqueueSyncFailure, identity, preferences, refresh, repos]
+  );
+
+  const toggleFavoriteStore = useCallback(
+    async (store: CommunityStoreSummary) => {
+      if (!identity) return;
+      const exists = favoriteStores.some((s) => s.id === store.id);
+      if (exists) {
+        await cloudSync.removeFavoriteStore(identity.userId, store.id);
+        setFavoriteStores((prev) => prev.filter((s) => s.id !== store.id));
+      } else {
+        await cloudSync.addFavoriteStore(identity.userId, store.id);
+        setFavoriteStores((prev) => [...prev, store]);
+      }
+    },
+    [cloudSync, favoriteStores, identity]
+  );
+
+  const searchCommunityStores = useCallback(
+    async (query: string): Promise<CommunityStoreSummary[]> => {
+      if (!identity) return [];
+      return cloudSync.searchCommunityStores(query);
+    },
+    [cloudSync, identity]
+  );
+
   const confirmAndSaveDraft = useCallback(
     async (
       draft: ReceiptDraft,
@@ -621,6 +856,13 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         normalizedName: it.normalizedName,
         canonicalKey: it.canonicalKey,
         canonicalDisplayName: it.canonicalDisplayName,
+        variantKey: it.variantKey ?? null,
+        variantDisplayName: it.variantDisplayName ?? null,
+        brand: it.brand ?? null,
+        packSize: it.packSize ?? null,
+        packUnit: it.packUnit ?? null,
+        gtinEan: it.gtinEan ?? null,
+        lineDiscount: it.lineDiscount ?? 0,
         category: it.category,
         quantity: it.quantity,
         unit: it.unit,
@@ -655,6 +897,58 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
             err
           );
         }
+
+        const keyDigits = receipt.accessKey.replace(/\D/g, "");
+        if (
+          preferences.sharePricesAnonymously &&
+          keyDigits.length === 44 &&
+          receiptItems.length > 0
+        ) {
+          const ingestPayload: IngestCommunityPricesRequest = {
+            accessKey: keyDigits,
+            cnpj: store.cnpj,
+            storeName: store.name,
+            storeAddress: draft.storeAddress ?? null,
+            purchasedAt: receipt.purchasedAt,
+            items: receiptItems.map((it) => ({
+              canonicalKey: it.canonicalKey,
+              canonicalDisplayName: it.canonicalDisplayName,
+              variantKey: it.variantKey ?? null,
+              variantDisplayName: it.variantDisplayName ?? null,
+              brand: it.brand ?? null,
+              packSize: it.packSize ?? null,
+              packUnit: it.packUnit ?? null,
+              gtinEan: it.gtinEan ?? null,
+              category: it.category,
+              quantity: it.quantity,
+              unit: it.unit,
+              unitPrice: it.unitPrice,
+              totalPrice: it.totalPrice,
+              lineDiscount: it.lineDiscount ?? 0,
+            })),
+          };
+          try {
+            const ingestRes = await cloudSync.ingestCommunityPrices(ingestPayload);
+            telemetry.trackEvent({
+              eventName: "community_ingest_completed",
+              severity: "info",
+              area: "community_ingest",
+              metadata: {
+                status: ingestRes.status,
+                observationsCreated: ingestRes.observationsCreated,
+                promosDetected: ingestRes.promosDetected,
+              },
+            });
+            void refreshCommunityProfile();
+          } catch (err) {
+            await enqueueSyncFailure(
+              "community_ingest",
+              keyDigits,
+              ingestPayload,
+              err
+            );
+          }
+        }
       }
       await refresh();
       const savedYearMonth = extractYearMonthFromIso(receipt.purchasedAt);
@@ -663,7 +957,44 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       );
       return receiptId;
     },
-    [cloudSync, enqueueSyncFailure, identity, refresh, repos, snapshot.stores]
+    [
+      cloudSync,
+      enqueueSyncFailure,
+      identity,
+      preferences.sharePricesAnonymously,
+      refresh,
+      refreshCommunityProfile,
+      repos,
+      snapshot.stores,
+    ]
+  );
+
+  const deleteReceipt = useCallback(
+    async (receiptId: string) => {
+      const deleted = await repos.receiptRepo.deleteReceiptById(receiptId);
+      if (deleted && identity) {
+        try {
+          await cloudSync.deleteReceipt(deleted.accessKey);
+        } catch (err) {
+          await enqueueSyncFailure(
+            "delete_receipt",
+            deleted.accessKey,
+            { accessKey: deleted.accessKey },
+            err
+          );
+        }
+      }
+      if (deleted) {
+        telemetry.trackEvent({
+          eventName: "receipt_deleted",
+          severity: "info",
+          area: "receipts",
+          metadata: { hadCloudSync: Boolean(identity) },
+        });
+      }
+      await refresh();
+    },
+    [cloudSync, enqueueSyncFailure, identity, refresh, repos]
   );
 
   const retryPendingItem = useCallback(
@@ -755,6 +1086,201 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     [refresh, repos]
   );
 
+  const geoFilter = useMemo<GeoFilterParams>(
+    () => ({
+      lat: userCoords?.lat ?? null,
+      lng: userCoords?.lng ?? null,
+      radiusKm: preferences.preferredRadiusKm,
+      city: preferences.preferredCity,
+      uf: preferences.preferredUf,
+    }),
+    [
+      preferences.preferredCity,
+      preferences.preferredRadiusKm,
+      preferences.preferredUf,
+      userCoords,
+    ]
+  );
+
+  const requestUserLocation = useCallback(async (): Promise<UserCoordinates | null> => {
+    const coords = await getCurrentCoordinates(true);
+    if (coords) setUserCoords(coords);
+    return coords;
+  }, []);
+
+  const refreshNearbyPromotions = useCallback(
+    async (category?: CategoryName | null): Promise<NearbyPromotionDTO[]> => {
+      if (!identity) {
+        setNearbyPromotions([]);
+        return [];
+      }
+      setIsPromotionsLoading(true);
+      try {
+        const list = await communityGateway.getNearbyPromotions(geoFilter, {
+          category: category ?? null,
+          limit: 20,
+        });
+        if (!category) {
+          setNearbyPromotions(list);
+        }
+        return list;
+      } catch (err) {
+        telemetry.captureException(err, {
+          area: "community_radar",
+          severity: "warn",
+        });
+        return [];
+      } finally {
+        setIsPromotionsLoading(false);
+      }
+    },
+    [communityGateway, geoFilter, identity]
+  );
+
+  useEffect(() => {
+    if (!identity || isLoading) return;
+    void getCurrentCoordinates(false).then((coords) => {
+      if (coords) setUserCoords(coords);
+    });
+  }, [identity, isLoading]);
+
+  useEffect(() => {
+    if (!identity || isLoading) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void refreshNearbyPromotions(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [identity, isLoading, refreshNearbyPromotions]);
+
+  const compareCommunityProduct = useCallback(
+    async (
+      canonicalKey: string,
+      options?: { variantKey?: string | null; level?: "canonical" | "variant" }
+    ): Promise<CommunityPriceComparisonDTO | null> => {
+      if (!identity) return null;
+      return communityGateway.compareCommunityPrices(
+        canonicalKey,
+        geoFilter,
+        options
+      );
+    },
+    [communityGateway, geoFilter, identity]
+  );
+
+  const getCommunityCatalog = useCallback(
+    async (search?: string, limit = 30): Promise<CommunityCatalogItemDTO[]> => {
+      if (!identity) return [];
+      return communityGateway.getCommunityCatalog(search, limit);
+    },
+    [communityGateway, identity]
+  );
+
+  const getCommunityBestOffersForList = useCallback(
+    async (canonicalKeys: string[]): Promise<CommunityBestOfferDTO[]> => {
+      if (!identity || canonicalKeys.length === 0) return [];
+      return communityGateway.getCommunityBestOffersBatch(
+        canonicalKeys,
+        geoFilter
+      );
+    },
+    [communityGateway, geoFilter, identity]
+  );
+
+  const getReceiptXray = useCallback(
+    async (accessKey: string): Promise<ReceiptXrayDTO | null> => {
+      if (!identity || accessKey.replace(/\D/g, "").length !== 44) return null;
+      return communityGateway.getReceiptXray(accessKey, geoFilter);
+    },
+    [communityGateway, geoFilter, identity]
+  );
+
+  const getNearbyStores = useCallback(
+    async (search?: string): Promise<NearbyStoreDTO[]> => {
+      if (!identity) return [];
+      return communityGateway.getNearbyStores(geoFilter, search);
+    },
+    [communityGateway, geoFilter, identity]
+  );
+
+  const ocrPriceLabel = useCallback(
+    async (payload: OcrLabelRequest): Promise<OcrLabelResponse> => {
+      if (!identity) {
+        throw new Error("Faça login para ler etiquetas de gôndola.");
+      }
+      return communityGateway.ocrPriceLabel(payload);
+    },
+    [communityGateway, identity]
+  );
+
+  const submitCommunityPriceReport = useCallback(
+    async (
+      payload: SubmitCommunityReportRequest
+    ): Promise<SubmitCommunityReportResponse> => {
+      if (!identity) {
+        throw new Error("Faça login para publicar preços.");
+      }
+      const res = await communityGateway.submitCommunityPriceReport(payload);
+      telemetry.trackEvent({
+        eventName: "manual_price_report_submitted",
+        severity: "info",
+        area: "community_report",
+        metadata: {
+          isPromo: payload.isPromo,
+          hasLabelPhoto: Boolean(payload.hasLabelPhoto),
+        },
+      });
+      void refreshNearbyPromotions(null);
+      void refreshCommunityProfile();
+      return res;
+    },
+    [communityGateway, identity, refreshCommunityProfile, refreshNearbyPromotions]
+  );
+
+  const votePriceObservation = useCallback(
+    async (
+      observationId: number,
+      voteType: VoteType
+    ): Promise<VoteObservationResultDTO> => {
+      if (!identity) {
+        throw new Error("Faça login para votar.");
+      }
+      const res = await communityGateway.votePriceObservation(observationId, voteType);
+      telemetry.trackEvent({
+        eventName: "price_observation_voted",
+        severity: "info",
+        area: "community_vote",
+        metadata: {
+          voteType,
+          resultingStatus: res.status,
+        },
+      });
+      return res;
+    },
+    [communityGateway, identity]
+  );
+
+  const suggestCatalogMerge = useCallback(
+    async (input: CatalogMergeSuggestionInput): Promise<number> => {
+      if (!identity) {
+        throw new Error("Faça login para reportar erro de produto.");
+      }
+      const id = await communityGateway.suggestCatalogMerge(input);
+      telemetry.trackEvent({
+        eventName: "catalog_merge_suggested",
+        severity: "info",
+        area: "community_catalog",
+        metadata: { entityType: input.entityType },
+      });
+      return id;
+    },
+    [communityGateway, identity]
+  );
+
   return (
     <DataContext.Provider
       value={{
@@ -762,6 +1288,15 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         shoppingList,
         pendingQueue,
         pendingSyncCount,
+        preferences,
+        contributionImpact,
+        favoriteStores,
+        isPullSyncing,
+        lastSyncedAt,
+        userCoords,
+        geoFilter,
+        nearbyPromotions,
+        isPromotionsLoading,
         availablePeriods,
         selectedPeriod,
         setSelectedPeriod,
@@ -775,8 +1310,25 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         initError,
         retryInit: initializeRepositories,
         retryPendingCloudSync,
+        pullCloudReceipts,
+        updatePreferences,
+        refreshCommunityProfile,
+        requestUserLocation,
+        refreshNearbyPromotions,
+        compareCommunityProduct,
+        getCommunityCatalog,
+        getCommunityBestOffersForList,
+        getReceiptXray,
+        getNearbyStores,
+        ocrPriceLabel,
+        submitCommunityPriceReport,
+        votePriceObservation,
+        suggestCatalogMerge,
+        toggleFavoriteStore,
+        searchCommunityStores,
         extractToDraft,
         confirmAndSaveDraft,
+        deleteReceipt,
         retryPendingItem,
         dismissPendingItem,
         dismissAllPendingItems,

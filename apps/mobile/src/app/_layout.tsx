@@ -73,6 +73,8 @@ function RootNavigator() {
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="receipt/draft" options={{ presentation: "card" }} />
         <Stack.Screen name="receipt/[id]" options={{ presentation: "card" }} />
+        <Stack.Screen name="report-price" options={{ presentation: "card" }} />
+        <Stack.Screen name="settings" options={{ presentation: "card" }} />
       </Stack>
     </>
   );

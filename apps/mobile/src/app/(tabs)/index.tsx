@@ -11,10 +11,13 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { LogOut, ReceiptText, TrendingDown } from "lucide-react-native";
+import { LogOut, MapPin, ReceiptText, Settings, Tag, TrendingDown } from "lucide-react-native";
 import {
   findTopSavingOpportunity,
+  formatDistanceKm,
+  formatGeoScopeNotice,
   formatPeriodPillLabel,
+  formatRelativeAgePtBr,
 } from "@notacerta/shared";
 import { useAuth } from "../../application/AuthContext";
 import { useAppData } from "../../application/DataContext";
@@ -51,6 +54,10 @@ export default function HomeScreen() {
     selectedPeriod,
     setSelectedPeriod,
     dashboardData,
+    nearbyPromotions,
+    geoFilter,
+    userCoords,
+    requestUserLocation,
   } = useAppData();
   const { setDraft } = useDraftReceipt();
   const [periodModalVisible, setPeriodModalVisible] = useState(false);
@@ -64,6 +71,20 @@ export default function HomeScreen() {
     () => new Map(stores.map((s) => [s.id, s])),
     [stores],
   );
+  const topPromotions = useMemo(
+    () => nearbyPromotions.slice(0, 3),
+    [nearbyPromotions],
+  );
+  const radarScopeNotice = useMemo(() => {
+    const first = topPromotions[0];
+    if (!first) return null;
+    return formatGeoScopeNotice(
+      first.scopeApplied,
+      geoFilter.radiusKm,
+      geoFilter.city ?? first.city,
+      geoFilter.uf ?? first.uf,
+    );
+  }, [geoFilter.city, geoFilter.radiusKm, geoFilter.uf, topPromotions]);
 
   const handleDismissQueue = async () => {
     if (pendingQueue.length === 0) return;
@@ -211,7 +232,22 @@ export default function HomeScreen() {
               selectedPeriod={selectedPeriod}
               onPress={() => setPeriodModalVisible(true)}
             />
-            <Pressable onPress={() => void signOut()} style={styles.logoutBtn}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Abrir configurações"
+              hitSlop={8}
+              onPress={() => router.push("/settings")}
+              style={styles.logoutBtn}
+            >
+              <Settings color={tokens.colors.text.secondary} size={15} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Sair da conta"
+              hitSlop={8}
+              onPress={() => void signOut()}
+              style={styles.logoutBtn}
+            >
               <LogOut color={tokens.colors.text.secondary} size={15} />
             </Pressable>
           </View>
@@ -290,6 +326,81 @@ export default function HomeScreen() {
             </View>
           </Pressable>
         )}
+
+        <Card style={styles.sectionCard}>
+          <View style={styles.sectionHeader}>
+            <View style={styles.radarTitleRow}>
+              <Tag color={tokens.colors.brand.primary} size={15} />
+              <Text style={styles.sectionTitle}>Radar de Promoções</Text>
+            </View>
+            <Pressable onPress={() => router.push("/(tabs)/compare")}>
+              <Text style={styles.seeAllLink}>Ver radar ›</Text>
+            </Pressable>
+          </View>
+
+          {!identity ? (
+            <Text style={styles.emptySectionText}>
+              Entre na sua conta para ver promoções verificadas na sua região.
+            </Text>
+          ) : topPromotions.length === 0 ? (
+            <View style={styles.radarEmptyBox}>
+              <Text style={styles.emptySectionText}>
+                Nenhuma promoção ativa na região ainda. Escaneie uma NFC-e para alimentar o radar.
+              </Text>
+              {!userCoords && (
+                <Pressable
+                  onPress={() => void requestUserLocation()}
+                  style={styles.gpsChip}
+                >
+                  <MapPin color={tokens.colors.brand.primary} size={13} />
+                  <Text style={styles.gpsChipText}>Ativar GPS</Text>
+                </Pressable>
+              )}
+            </View>
+          ) : (
+            <View style={styles.promoList}>
+              {radarScopeNotice && (
+                <View style={styles.scopeBanner}>
+                  <Text style={styles.scopeBannerText}>{radarScopeNotice}</Text>
+                </View>
+              )}
+              {topPromotions.map((promo) => {
+                const dist = formatDistanceKm(promo.distanceKm);
+                const age = formatRelativeAgePtBr(promo.observedAt);
+                return (
+                  <Pressable
+                    key={promo.observationId}
+                    onPress={() => router.push("/(tabs)/compare")}
+                    style={styles.promoRow}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={styles.promoName} numberOfLines={1}>
+                        {promo.variantDisplayName || promo.canonicalDisplayName}
+                      </Text>
+                      <Text style={styles.promoMeta} numberOfLines={1}>
+                        {promo.storeName}
+                        {dist ? ` · ${dist}` : ""}
+                        {age ? ` · ${age}` : ""}
+                      </Text>
+                    </View>
+                    <View style={{ alignItems: "flex-end", gap: 2 }}>
+                      <Text style={styles.promoPrice}>
+                        {formatCurrency(promo.unitPrice)}/{promo.unit.toLowerCase()}
+                      </Text>
+                      {promo.promoDiscountPct != null && (
+                        <View style={styles.promoPill}>
+                          <Text style={styles.promoPillText}>
+                            -{Math.round(promo.promoDiscountPct)}%
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+        </Card>
 
         <Card style={styles.sectionCard}>
           <View style={styles.sectionHeader}>
@@ -393,9 +504,9 @@ const styles = StyleSheet.create({
     color: tokens.colors.text.primary,
   },
   logoutBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     backgroundColor: tokens.colors.bg.surface,
     borderColor: tokens.colors.border.subtle,
     borderWidth: 1,
@@ -547,4 +658,68 @@ const styles = StyleSheet.create({
     color: tokens.colors.text.secondary,
   },
   receiptsList: { gap: 8 },
+  radarTitleRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  radarEmptyBox: { alignItems: "center", gap: 8 },
+  gpsChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: tokens.colors.brand.soft,
+    borderColor: tokens.colors.brand.border,
+    borderWidth: 1,
+    borderRadius: tokens.radius.full,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  gpsChipText: {
+    fontSize: 11.5,
+    fontWeight: "700",
+    color: tokens.colors.brand.primary,
+  },
+  scopeBanner: {
+    backgroundColor: tokens.colors.semantic.warningSoft,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  scopeBannerText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: "#92400E",
+  },
+  promoList: { gap: 8 },
+  promoRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    backgroundColor: tokens.colors.bg.canvas,
+    borderRadius: 12,
+    padding: 10,
+  },
+  promoName: {
+    fontSize: 12.5,
+    fontWeight: "700",
+    color: tokens.colors.text.primary,
+  },
+  promoMeta: {
+    fontSize: 10.5,
+    color: tokens.colors.text.secondary,
+  },
+  promoPrice: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: tokens.colors.brand.primary,
+  },
+  promoPill: {
+    backgroundColor: tokens.colors.semantic.successSoft,
+    borderRadius: tokens.radius.full,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+  },
+  promoPillText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: tokens.colors.semantic.success,
+  },
 });

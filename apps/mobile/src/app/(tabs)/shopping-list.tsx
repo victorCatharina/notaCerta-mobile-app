@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Modal,
   Pressable,
@@ -10,32 +10,113 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Check, Plus, X } from "lucide-react-native";
-import { optimizeShoppingList, UnitType } from "@notacerta/shared";
+import {
+  CommunityBestOfferDTO,
+  formatGeoScopeNotice,
+  optimizeShoppingList,
+  optimizeShoppingListWithCommunity,
+  UnitType,
+} from "@notacerta/shared";
+import { useAuth } from "../../application/AuthContext";
 import { useAppData } from "../../application/DataContext";
 import { Card } from "../../presentation/components/Card";
 import { tokens } from "../../presentation/theme/tokens";
 import { formatCurrency } from "../../presentation/utils/format";
 
 export default function ShoppingListScreen() {
+  const { identity } = useAuth();
   const {
     shoppingList,
     items,
     receipts,
     stores,
     canonicalProducts,
+    geoFilter,
+    getCommunityBestOffersForList,
     toggleShoppingItem,
     addShoppingItem,
   } = useAppData();
 
+  const [priceBasis, setPriceBasis] = useState<"community" | "personal">(
+    identity ? "community" : "personal"
+  );
+  const effectivePriceBasis = identity ? priceBasis : "personal";
+  const [communityOffers, setCommunityOffers] = useState<CommunityBestOfferDTO[]>(
+    []
+  );
   const [modalVisible, setModalVisible] = useState(false);
   const [newLabel, setNewLabel] = useState("");
   const [newQty, setNewQty] = useState("1");
   const [newUnit, setNewUnit] = useState<UnitType>("UN");
 
-  const plan = useMemo(
-    () => optimizeShoppingList(shoppingList, items, receipts, stores, canonicalProducts),
-    [shoppingList, items, receipts, stores, canonicalProducts]
+  const canonicalKeys = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          shoppingList
+            .map((li) => li.canonicalKey)
+            .filter((k): k is string => Boolean(k))
+        )
+      ),
+    [shoppingList]
   );
+
+  useEffect(() => {
+    if (!identity || effectivePriceBasis !== "community" || canonicalKeys.length === 0) {
+      return;
+    }
+    let cancelled = false;
+    void getCommunityBestOffersForList(canonicalKeys)
+      .then((offers) => {
+        if (!cancelled) setCommunityOffers(offers);
+      })
+      .catch(() => {
+        if (!cancelled) setCommunityOffers([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canonicalKeys, effectivePriceBasis, getCommunityBestOffersForList, identity]);
+
+  const plan = useMemo(
+    () =>
+      effectivePriceBasis === "community" && identity
+        ? optimizeShoppingListWithCommunity(
+            shoppingList,
+            communityOffers,
+            items,
+            receipts,
+            stores,
+            canonicalProducts
+          )
+        : optimizeShoppingList(
+            shoppingList,
+            items,
+            receipts,
+            stores,
+            canonicalProducts
+          ),
+    [
+      canonicalProducts,
+      communityOffers,
+      effectivePriceBasis,
+      identity,
+      items,
+      receipts,
+      shoppingList,
+      stores,
+    ]
+  );
+
+  const scopeNotice = useMemo(() => {
+    if (effectivePriceBasis !== "community" || communityOffers.length === 0) return null;
+    return formatGeoScopeNotice(
+      communityOffers[0]!.scopeApplied,
+      geoFilter.radiusKm,
+      geoFilter.city,
+      geoFilter.uf
+    );
+  }, [communityOffers, effectivePriceBasis, geoFilter.city, geoFilter.radiusKm, geoFilter.uf]);
 
   const handleAdd = async () => {
     const label = newLabel.trim();
@@ -58,10 +139,61 @@ export default function ShoppingListScreen() {
           </Pressable>
         </View>
 
+        {identity && (
+          <View style={styles.basisRow}>
+            <Pressable
+              onPress={() => setPriceBasis("community")}
+              accessibilityRole="button"
+              accessibilityState={{ selected: effectivePriceBasis === "community" }}
+              style={[
+                styles.basisBtn,
+                effectivePriceBasis === "community" && styles.basisBtnActive,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.basisBtnText,
+                  effectivePriceBasis === "community" && styles.basisBtnTextActive,
+                ]}
+              >
+                Comunidade na região
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setPriceBasis("personal")}
+              accessibilityRole="button"
+              accessibilityState={{ selected: effectivePriceBasis === "personal" }}
+              style={[
+                styles.basisBtn,
+                effectivePriceBasis === "personal" && styles.basisBtnActive,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.basisBtnText,
+                  effectivePriceBasis === "personal" && styles.basisBtnTextActive,
+                ]}
+              >
+                Meu histórico
+              </Text>
+            </Pressable>
+          </View>
+        )}
+
+        {scopeNotice && (
+          <View style={styles.scopeBanner}>
+            <Text style={styles.scopeBannerText}>{scopeNotice}</Text>
+          </View>
+        )}
+
         <View style={styles.optBanner}>
           <View style={styles.optLeft}>
             <Text style={styles.optTitle}>Total estimado: {formatCurrency(plan.estimatedTotal)}</Text>
-            <Text style={styles.optSub}>Dividido pelo menor preço histórico por mercado</Text>
+            <Text style={styles.optSub}>
+              {effectivePriceBasis === "community" && identity
+                ? "Priorizando preços comunitários da região (fallback no seu histórico)"
+                : "Dividido pelo menor preço histórico por mercado"}
+            </Text>
           </View>
           {plan.estimatedSavings > 0 && (
             <View style={styles.savingPill}>
@@ -212,4 +344,17 @@ const styles = StyleSheet.create({
   unitBtnTextActive: { color: "#FFFFFF" },
   saveBtn: { backgroundColor: tokens.colors.brand.primary, borderRadius: 12, height: 46, alignItems: "center", justifyContent: "center" },
   saveBtnText: { color: "#FFFFFF", fontSize: 14, fontWeight: "700" },
+  basisRow: { flexDirection: "row", gap: 8 },
+  basisBtn: {
+    flex: 1, borderWidth: 1, borderColor: tokens.colors.border.subtle,
+    backgroundColor: tokens.colors.bg.surface, borderRadius: 10, paddingVertical: 8, alignItems: "center",
+  },
+  basisBtnActive: { backgroundColor: tokens.colors.brand.soft, borderColor: tokens.colors.brand.primary },
+  basisBtnText: { fontSize: 12, fontWeight: "700", color: tokens.colors.text.secondary },
+  basisBtnTextActive: { color: tokens.colors.brand.primary },
+  scopeBanner: {
+    backgroundColor: tokens.colors.semantic.warningSoft, borderRadius: 10,
+    paddingHorizontal: 10, paddingVertical: 6,
+  },
+  scopeBannerText: { fontSize: 11, fontWeight: "600", color: "#92400E" },
 });

@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS receipts (
   source TEXT NOT NULL,
   extraction_mode TEXT NOT NULL DEFAULT 'manual',
   created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT '',
+  deleted_at TEXT,
   FOREIGN KEY (store_id) REFERENCES stores(id)
 );
 
@@ -57,6 +59,13 @@ CREATE TABLE IF NOT EXISTS receipt_items (
   normalized_name TEXT NOT NULL,
   canonical_key TEXT NOT NULL,
   canonical_display_name TEXT NOT NULL,
+  variant_key TEXT,
+  variant_display_name TEXT,
+  brand TEXT,
+  pack_size REAL,
+  pack_unit TEXT,
+  gtin_ean TEXT,
+  line_discount REAL NOT NULL DEFAULT 0,
   category TEXT NOT NULL,
   quantity REAL NOT NULL,
   unit TEXT NOT NULL,
@@ -92,6 +101,12 @@ CREATE TABLE IF NOT EXISTS pending_cloud_sync (
   payload_json TEXT NOT NULL,
   retry_count INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_metadata (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 

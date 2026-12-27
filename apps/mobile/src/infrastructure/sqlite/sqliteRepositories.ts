@@ -20,6 +20,7 @@ import {
   PeriodExportData,
   PeriodFilter,
   ProductAlias,
+  PulledReceiptBundle,
   Receipt,
   ReceiptItem,
   ReceiptPageQuery,
@@ -36,6 +37,7 @@ import {
 } from "@notacerta/shared";
 import { IOfflineQueueRepository } from "../../domain/ports/IOfflineQueueRepository";
 import {
+  IMetadataRepository,
   IReceiptRepository,
   ReceiptSnapshot,
 } from "../../domain/ports/IReceiptRepository";
@@ -144,6 +146,54 @@ async function upsertReceiptPeriodSummary(
   );
 }
 
+async function ensureV3Schema(db: SQLite.SQLiteDatabase): Promise<void> {
+  const receiptCols = await db.getAllAsync<{ name: string }>(
+    "PRAGMA table_info(receipts)"
+  );
+  const receiptColSet = new Set(receiptCols.map((c) => c.name));
+  if (!receiptColSet.has("updated_at")) {
+    await db.execAsync(
+      "ALTER TABLE receipts ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"
+    );
+  }
+  if (!receiptColSet.has("deleted_at")) {
+    await db.execAsync("ALTER TABLE receipts ADD COLUMN deleted_at TEXT");
+  }
+
+  const itemCols = await db.getAllAsync<{ name: string }>(
+    "PRAGMA table_info(receipt_items)"
+  );
+  const itemColSet = new Set(itemCols.map((c) => c.name));
+  const itemAlterStatements: Array<[string, string]> = [
+    ["variant_key", "ALTER TABLE receipt_items ADD COLUMN variant_key TEXT"],
+    [
+      "variant_display_name",
+      "ALTER TABLE receipt_items ADD COLUMN variant_display_name TEXT",
+    ],
+    ["brand", "ALTER TABLE receipt_items ADD COLUMN brand TEXT"],
+    ["pack_size", "ALTER TABLE receipt_items ADD COLUMN pack_size REAL"],
+    ["pack_unit", "ALTER TABLE receipt_items ADD COLUMN pack_unit TEXT"],
+    ["gtin_ean", "ALTER TABLE receipt_items ADD COLUMN gtin_ean TEXT"],
+    [
+      "line_discount",
+      "ALTER TABLE receipt_items ADD COLUMN line_discount REAL NOT NULL DEFAULT 0",
+    ],
+  ];
+  for (const [col, sql] of itemAlterStatements) {
+    if (!itemColSet.has(col)) {
+      await db.execAsync(sql);
+    }
+  }
+
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS app_metadata (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+}
+
 async function getSqliteDb(): Promise<SQLite.SQLiteDatabase> {
   if (!sharedDbPromise) {
     sharedDbPromise = (async () => {
@@ -151,6 +201,7 @@ async function getSqliteDb(): Promise<SQLite.SQLiteDatabase> {
         const db = await SQLite.openDatabaseAsync("notacerta_v2.db");
         await db.execAsync(SQLITE_SCHEMA_DDL);
         await ensurePeriodSchema(db);
+        await ensureV3Schema(db);
         return db;
       } catch (err) {
         sharedDbPromise = null;
@@ -371,6 +422,73 @@ export class MemoryReceiptRepository implements IReceiptRepository {
       it.id === itemId ? { ...it, category } : it
     );
   }
+
+  async deleteReceiptById(receiptId: string): Promise<Receipt | null> {
+    const existing = this.receipts.find((r) => r.id === receiptId) ?? null;
+    if (!existing) return null;
+    this.receipts = this.receipts.filter((r) => r.id !== receiptId);
+    this.items = this.items.filter((it) => it.receiptId !== receiptId);
+    return existing;
+  }
+
+  async applyPulledReceipts(
+    bundles: PulledReceiptBundle[]
+  ): Promise<{ applied: number; deleted: number }> {
+    let applied = 0;
+    let deleted = 0;
+    for (const bundle of bundles) {
+      const existing = this.receipts.find(
+        (r) => r.accessKey === bundle.receipt.accessKey
+      );
+      if (bundle.receipt.deletedAt) {
+        if (existing) {
+          this.receipts = this.receipts.filter((r) => r.id !== existing.id);
+          this.items = this.items.filter((it) => it.receiptId !== existing.id);
+          deleted += 1;
+        }
+        continue;
+      }
+
+      if (
+        existing?.updatedAt &&
+        bundle.receipt.updatedAt &&
+        existing.updatedAt > bundle.receipt.updatedAt
+      ) {
+        continue;
+      }
+
+      let store = this.stores.find((s) => s.cnpj === bundle.store.cnpj);
+      if (!store) {
+        store = {
+          id: `store-${bundle.store.cnpj.replace(/\D/g, "") || Date.now()}`,
+          ...bundle.store,
+        };
+        this.stores.push(store);
+      }
+
+      const receiptId =
+        existing?.id ?? `rec-${bundle.receipt.accessKey.slice(-12)}`;
+      const nextReceipt: Receipt = {
+        id: receiptId,
+        storeId: store.id,
+        ...bundle.receipt,
+      };
+      this.receipts = [
+        ...this.receipts.filter((r) => r.id !== receiptId),
+        nextReceipt,
+      ];
+      this.items = [
+        ...this.items.filter((it) => it.receiptId !== receiptId),
+        ...bundle.items.map((it, idx) => ({
+          id: `item-${receiptId}-${it.lineIndex || idx + 1}`,
+          receiptId,
+          ...it,
+        })),
+      ];
+      applied += 1;
+    }
+    return { applied, deleted };
+  }
 }
 
 export class MemoryShoppingListRepository implements IShoppingListRepository {
@@ -516,10 +634,13 @@ export class SqliteReceiptRepository implements IReceiptRepository {
     const itemRows = await db.getAllAsync<{
       id: string; receipt_id: string; raw_name: string; clean_name: string;
       normalized_name: string; canonical_key: string; canonical_display_name: string;
+      variant_key: string | null; variant_display_name: string | null;
+      brand: string | null; pack_size: number | null; pack_unit: UnitType | null;
+      gtin_ean: string | null; line_discount: number;
       category: CategoryName; quantity: number; unit: UnitType;
       unit_price: number; total_price: number; line_index: number;
     }>(
-      "SELECT id, receipt_id, raw_name, clean_name, normalized_name, canonical_key, canonical_display_name, category, quantity, unit, unit_price, total_price, line_index FROM receipt_items ORDER BY line_index ASC"
+      "SELECT id, receipt_id, raw_name, clean_name, normalized_name, canonical_key, canonical_display_name, variant_key, variant_display_name, brand, pack_size, pack_unit, gtin_ean, line_discount, category, quantity, unit, unit_price, total_price, line_index FROM receipt_items ORDER BY line_index ASC"
     );
 
     const cpRows = await db.getAllAsync<{
@@ -542,7 +663,15 @@ export class SqliteReceiptRepository implements IReceiptRepository {
       items: itemRows.map((r) => ({
         id: r.id, receiptId: r.receipt_id, rawName: r.raw_name, cleanName: r.clean_name,
         normalizedName: r.normalized_name, canonicalKey: r.canonical_key,
-        canonicalDisplayName: r.canonical_display_name, category: r.category,
+        canonicalDisplayName: r.canonical_display_name,
+        variantKey: r.variant_key ?? null,
+        variantDisplayName: r.variant_display_name ?? null,
+        brand: r.brand ?? null,
+        packSize: r.pack_size ?? null,
+        packUnit: r.pack_unit ?? null,
+        gtinEan: r.gtin_ean ?? null,
+        lineDiscount: r.line_discount ?? 0,
+        category: r.category,
         quantity: r.quantity, unit: r.unit, unitPrice: r.unit_price,
         totalPrice: r.total_price, lineIndex: r.line_index,
       })),
@@ -770,6 +899,13 @@ export class SqliteReceiptRepository implements IReceiptRepository {
         normalized_name: string;
         canonical_key: string;
         canonical_display_name: string;
+        variant_key: string | null;
+        variant_display_name: string | null;
+        brand: string | null;
+        pack_size: number | null;
+        pack_unit: UnitType | null;
+        gtin_ean: string | null;
+        line_discount: number;
         category: CategoryName;
         quantity: number;
         unit: UnitType;
@@ -777,7 +913,7 @@ export class SqliteReceiptRepository implements IReceiptRepository {
         total_price: number;
         line_index: number;
       }>(
-        `SELECT id, receipt_id, raw_name, clean_name, normalized_name, canonical_key, canonical_display_name, category, quantity, unit, unit_price, total_price, line_index
+        `SELECT id, receipt_id, raw_name, clean_name, normalized_name, canonical_key, canonical_display_name, variant_key, variant_display_name, brand, pack_size, pack_unit, gtin_ean, line_discount, category, quantity, unit, unit_price, total_price, line_index
          FROM receipt_items
          WHERE ${itemConditions.join(" AND ")}
          ORDER BY line_index ASC`,
@@ -791,6 +927,13 @@ export class SqliteReceiptRepository implements IReceiptRepository {
         normalizedName: r.normalized_name,
         canonicalKey: r.canonical_key,
         canonicalDisplayName: r.canonical_display_name,
+        variantKey: r.variant_key ?? null,
+        variantDisplayName: r.variant_display_name ?? null,
+        brand: r.brand ?? null,
+        packSize: r.pack_size ?? null,
+        packUnit: r.pack_unit ?? null,
+        gtinEan: r.gtin_ean ?? null,
+        lineDiscount: r.line_discount ?? 0,
         category: r.category,
         quantity: r.quantity,
         unit: r.unit,
@@ -855,6 +998,13 @@ export class SqliteReceiptRepository implements IReceiptRepository {
       normalized_name: string;
       canonical_key: string;
       canonical_display_name: string;
+      variant_key: string | null;
+      variant_display_name: string | null;
+      brand: string | null;
+      pack_size: number | null;
+      pack_unit: UnitType | null;
+      gtin_ean: string | null;
+      line_discount: number;
       category: CategoryName;
       quantity: number;
       unit: UnitType;
@@ -862,7 +1012,7 @@ export class SqliteReceiptRepository implements IReceiptRepository {
       total_price: number;
       line_index: number;
     }>(
-      `SELECT ri.id, ri.receipt_id, ri.raw_name, ri.clean_name, ri.normalized_name, ri.canonical_key, ri.canonical_display_name, ri.category, ri.quantity, ri.unit, ri.unit_price, ri.total_price, ri.line_index
+      `SELECT ri.id, ri.receipt_id, ri.raw_name, ri.clean_name, ri.normalized_name, ri.canonical_key, ri.canonical_display_name, ri.variant_key, ri.variant_display_name, ri.brand, ri.pack_size, ri.pack_unit, ri.gtin_ean, ri.line_discount, ri.category, ri.quantity, ri.unit, ri.unit_price, ri.total_price, ri.line_index
        FROM receipt_items ri
        INNER JOIN receipts r ON r.id = ri.receipt_id
        LEFT JOIN stores s ON s.id = r.store_id
@@ -880,6 +1030,13 @@ export class SqliteReceiptRepository implements IReceiptRepository {
       normalizedName: r.normalized_name,
       canonicalKey: r.canonical_key,
       canonicalDisplayName: r.canonical_display_name,
+      variantKey: r.variant_key ?? null,
+      variantDisplayName: r.variant_display_name ?? null,
+      brand: r.brand ?? null,
+      packSize: r.pack_size ?? null,
+      packUnit: r.pack_unit ?? null,
+      gtinEan: r.gtin_ean ?? null,
+      lineDiscount: r.line_discount ?? 0,
       category: r.category,
       quantity: r.quantity,
       unit: r.unit,
@@ -970,6 +1127,13 @@ export class SqliteReceiptRepository implements IReceiptRepository {
         normalized_name: string;
         canonical_key: string;
         canonical_display_name: string;
+        variant_key: string | null;
+        variant_display_name: string | null;
+        brand: string | null;
+        pack_size: number | null;
+        pack_unit: UnitType | null;
+        gtin_ean: string | null;
+        line_discount: number;
         category: CategoryName;
         quantity: number;
         unit: UnitType;
@@ -977,7 +1141,7 @@ export class SqliteReceiptRepository implements IReceiptRepository {
         total_price: number;
         line_index: number;
       }>(
-        `SELECT ri.id, ri.receipt_id, ri.raw_name, ri.clean_name, ri.normalized_name, ri.canonical_key, ri.canonical_display_name, ri.category, ri.quantity, ri.unit, ri.unit_price, ri.total_price, ri.line_index
+        `SELECT ri.id, ri.receipt_id, ri.raw_name, ri.clean_name, ri.normalized_name, ri.canonical_key, ri.canonical_display_name, ri.variant_key, ri.variant_display_name, ri.brand, ri.pack_size, ri.pack_unit, ri.gtin_ean, ri.line_discount, ri.category, ri.quantity, ri.unit, ri.unit_price, ri.total_price, ri.line_index
          FROM receipt_items ri
          INNER JOIN receipts r ON r.id = ri.receipt_id
          ${itemWhere}
@@ -1013,6 +1177,13 @@ export class SqliteReceiptRepository implements IReceiptRepository {
         normalizedName: r.normalized_name,
         canonicalKey: r.canonical_key,
         canonicalDisplayName: r.canonical_display_name,
+        variantKey: r.variant_key ?? null,
+        variantDisplayName: r.variant_display_name ?? null,
+        brand: r.brand ?? null,
+        packSize: r.pack_size ?? null,
+        packUnit: r.pack_unit ?? null,
+        gtinEan: r.gtin_ean ?? null,
+        lineDiscount: r.line_discount ?? 0,
         category: r.category,
         quantity: r.quantity,
         unit: r.unit,
@@ -1055,21 +1226,25 @@ export class SqliteReceiptRepository implements IReceiptRepository {
         [store.id, store.cnpj, store.name, store.shortName, now]
       );
       await db.runAsync(
-        "INSERT INTO receipts (id, access_key, store_id, purchased_at, purchased_year_month, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO receipts (id, access_key, store_id, purchased_at, purchased_year_month, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
           receipt.id, receipt.accessKey, receipt.storeId, receipt.purchasedAt, yearMonth,
           receipt.subtotalAmount, receipt.discountAmount, receipt.totalAmount,
           receipt.itemCount, receipt.source, receipt.extractionMode, now,
+          receipt.updatedAt || now,
         ]
       );
       await upsertReceiptPeriodSummary(db, yearMonth, receipt.totalAmount, now);
       for (const it of items) {
         await db.runAsync(
-          "INSERT INTO receipt_items (id, receipt_id, raw_name, clean_name, normalized_name, canonical_key, canonical_display_name, category, quantity, unit, unit_price, total_price, line_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO receipt_items (id, receipt_id, raw_name, clean_name, normalized_name, canonical_key, canonical_display_name, variant_key, variant_display_name, brand, pack_size, pack_unit, gtin_ean, line_discount, category, quantity, unit, unit_price, total_price, line_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           [
             it.id, it.receiptId, it.rawName, it.cleanName, it.normalizedName,
-            it.canonicalKey, it.canonicalDisplayName, it.category, it.quantity,
-            it.unit, it.unitPrice, it.totalPrice, it.lineIndex,
+            it.canonicalKey, it.canonicalDisplayName,
+            it.variantKey ?? null, it.variantDisplayName ?? null,
+            it.brand ?? null, it.packSize ?? null, it.packUnit ?? null,
+            it.gtinEan ?? null, it.lineDiscount ?? 0,
+            it.category, it.quantity, it.unit, it.unitPrice, it.totalPrice, it.lineIndex,
           ]
         );
       }
@@ -1082,6 +1257,249 @@ export class SqliteReceiptRepository implements IReceiptRepository {
       category,
       itemId,
     ]);
+  }
+
+  async deleteReceiptById(receiptId: string): Promise<Receipt | null> {
+    return runInTransaction(async (db) => {
+      const row = await db.getFirstAsync<{
+        id: string;
+        access_key: string;
+        store_id: string;
+        purchased_at: string;
+        purchased_year_month: string;
+        subtotal_amount: number;
+        discount_amount: number;
+        total_amount: number;
+        item_count: number;
+        source: Receipt["source"];
+        extraction_mode: ExtractionMode;
+      }>(
+        "SELECT id, access_key, store_id, purchased_at, purchased_year_month, subtotal_amount, discount_amount, total_amount, item_count, source, extraction_mode FROM receipts WHERE id = ?",
+        [receiptId]
+      );
+      if (!row) return null;
+
+      await db.runAsync("DELETE FROM receipt_items WHERE receipt_id = ?", [
+        receiptId,
+      ]);
+      await db.runAsync("DELETE FROM receipts WHERE id = ?", [receiptId]);
+
+      const ym =
+        row.purchased_year_month || extractYearMonthFromIso(row.purchased_at);
+      await db.runAsync(
+        `UPDATE receipt_period_summaries
+         SET receipt_count = MAX(receipt_count - 1, 0),
+             total_amount = ROUND(total_amount - ?, 2),
+             updated_at = ?
+         WHERE year_month = ?`,
+        [round2(row.total_amount), new Date().toISOString(), ym]
+      );
+      await db.runAsync(
+        "DELETE FROM receipt_period_summaries WHERE year_month = ? AND receipt_count <= 0",
+        [ym]
+      );
+
+      return {
+        id: row.id,
+        accessKey: row.access_key,
+        storeId: row.store_id,
+        purchasedAt: row.purchased_at,
+        subtotalAmount: row.subtotal_amount,
+        discountAmount: row.discount_amount,
+        totalAmount: row.total_amount,
+        itemCount: row.item_count,
+        source: row.source,
+        extractionMode: row.extraction_mode,
+      };
+    });
+  }
+
+  async applyPulledReceipts(
+    bundles: PulledReceiptBundle[]
+  ): Promise<{ applied: number; deleted: number }> {
+    if (bundles.length === 0) return { applied: 0, deleted: 0 };
+
+    return runInTransaction(async (db) => {
+      let applied = 0;
+      let deleted = 0;
+      let dirtySummaries = false;
+      const now = new Date().toISOString();
+
+      for (const bundle of bundles) {
+        const existing = await db.getFirstAsync<{
+          id: string;
+          updated_at: string;
+        }>(
+          "SELECT id, updated_at FROM receipts WHERE access_key = ?",
+          [bundle.receipt.accessKey]
+        );
+
+        if (bundle.receipt.deletedAt) {
+          if (existing) {
+            await db.runAsync("DELETE FROM receipt_items WHERE receipt_id = ?", [
+              existing.id,
+            ]);
+            await db.runAsync("DELETE FROM receipts WHERE id = ?", [
+              existing.id,
+            ]);
+            deleted += 1;
+            dirtySummaries = true;
+          }
+          continue;
+        }
+
+        if (
+          existing?.updated_at &&
+          bundle.receipt.updatedAt &&
+          existing.updated_at > bundle.receipt.updatedAt
+        ) {
+          continue;
+        }
+
+        let storeRow = await db.getFirstAsync<{ id: string }>(
+          "SELECT id FROM stores WHERE cnpj = ?",
+          [bundle.store.cnpj]
+        );
+        if (!storeRow) {
+          const newStoreId = `store-${bundle.store.cnpj.replace(/\D/g, "") || Date.now()}`;
+          await db.runAsync(
+            "INSERT OR IGNORE INTO stores (id, cnpj, name, short_name, created_at) VALUES (?, ?, ?, ?, ?)",
+            [
+              newStoreId,
+              bundle.store.cnpj,
+              bundle.store.name,
+              bundle.store.shortName,
+              now,
+            ]
+          );
+          storeRow = { id: newStoreId };
+        }
+
+        const receiptId =
+          existing?.id ?? `rec-${bundle.receipt.accessKey.slice(-12)}`;
+        const yearMonth = extractYearMonthFromIso(bundle.receipt.purchasedAt);
+
+        if (existing) {
+          await db.runAsync("DELETE FROM receipt_items WHERE receipt_id = ?", [
+            receiptId,
+          ]);
+          await db.runAsync(
+            `UPDATE receipts
+             SET store_id = ?, purchased_at = ?, purchased_year_month = ?,
+                 subtotal_amount = ?, discount_amount = ?, total_amount = ?,
+                 item_count = ?, source = ?, extraction_mode = ?,
+                 updated_at = ?, deleted_at = NULL
+             WHERE id = ?`,
+            [
+              storeRow.id,
+              bundle.receipt.purchasedAt,
+              yearMonth,
+              bundle.receipt.subtotalAmount,
+              bundle.receipt.discountAmount,
+              bundle.receipt.totalAmount,
+              bundle.receipt.itemCount,
+              bundle.receipt.source,
+              bundle.receipt.extractionMode,
+              bundle.receipt.updatedAt || now,
+              receiptId,
+            ]
+          );
+        } else {
+          await db.runAsync(
+            `INSERT INTO receipts (
+               id, access_key, store_id, purchased_at, purchased_year_month,
+               subtotal_amount, discount_amount, total_amount, item_count,
+               source, extraction_mode, created_at, updated_at, deleted_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+            [
+              receiptId,
+              bundle.receipt.accessKey,
+              storeRow.id,
+              bundle.receipt.purchasedAt,
+              yearMonth,
+              bundle.receipt.subtotalAmount,
+              bundle.receipt.discountAmount,
+              bundle.receipt.totalAmount,
+              bundle.receipt.itemCount,
+              bundle.receipt.source,
+              bundle.receipt.extractionMode,
+              now,
+              bundle.receipt.updatedAt || now,
+            ]
+          );
+        }
+
+        for (let idx = 0; idx < bundle.items.length; idx++) {
+          const it = bundle.items[idx]!;
+          const lineIdx = it.lineIndex || idx + 1;
+          await db.runAsync(
+            `INSERT INTO receipt_items (
+               id, receipt_id, raw_name, clean_name, normalized_name,
+               canonical_key, canonical_display_name, variant_key,
+               variant_display_name, brand, pack_size, pack_unit, gtin_ean,
+               line_discount, category, quantity, unit, unit_price, total_price, line_index
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              `item-${receiptId}-${lineIdx}`,
+              receiptId,
+              it.rawName,
+              it.cleanName,
+              it.normalizedName,
+              it.canonicalKey,
+              it.canonicalDisplayName,
+              it.variantKey ?? null,
+              it.variantDisplayName ?? null,
+              it.brand ?? null,
+              it.packSize ?? null,
+              it.packUnit ?? null,
+              it.gtinEan ?? null,
+              it.lineDiscount ?? 0,
+              it.category,
+              it.quantity,
+              it.unit,
+              it.unitPrice,
+              it.totalPrice,
+              lineIdx,
+            ]
+          );
+        }
+
+        applied += 1;
+        dirtySummaries = true;
+      }
+
+      if (dirtySummaries) {
+        const groups = await db.getAllAsync<{
+          year_month: string;
+          receipt_count: number;
+          total_amount: number;
+        }>(
+          `SELECT purchased_year_month as year_month, COUNT(*) as receipt_count, ROUND(SUM(total_amount), 2) as total_amount
+           FROM receipts
+           WHERE purchased_year_month <> ''
+           GROUP BY purchased_year_month`
+        );
+        await db.runAsync("DELETE FROM receipt_period_summaries");
+        for (const group of groups) {
+          const parsed = parseYearMonth(group.year_month);
+          if (!parsed) continue;
+          await db.runAsync(
+            `INSERT INTO receipt_period_summaries (year_month, year, month, receipt_count, total_amount, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [
+              group.year_month,
+              parsed.year,
+              parsed.month,
+              group.receipt_count,
+              round2(group.total_amount),
+              now,
+            ]
+          );
+        }
+      }
+
+      return { applied, deleted };
+    });
   }
 }
 
@@ -1389,11 +1807,48 @@ export class SqliteSyncQueueRepository implements ISyncQueueRepository {
   }
 }
 
+export class MemoryMetadataRepository implements IMetadataRepository {
+  private map = new Map<string, string>();
+  async init(): Promise<void> {}
+  async get(key: string): Promise<string | null> {
+    return this.map.get(key) ?? null;
+  }
+  async set(key: string, value: string): Promise<void> {
+    this.map.set(key, value);
+  }
+}
+
+export class SqliteMetadataRepository implements IMetadataRepository {
+  async init(): Promise<void> {
+    await getSqliteDb();
+  }
+  async get(key: string): Promise<string | null> {
+    const db = await getSqliteDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      "SELECT value FROM app_metadata WHERE key = ?",
+      [key]
+    );
+    return row?.value ?? null;
+  }
+  async set(key: string, value: string): Promise<void> {
+    const db = await getSqliteDb();
+    await db.runAsync(
+      `INSERT INTO app_metadata (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value = excluded.value,
+         updated_at = excluded.updated_at`,
+      [key, value, new Date().toISOString()]
+    );
+  }
+}
+
 export function createRepositories(): {
   receiptRepo: IReceiptRepository;
   shoppingListRepo: IShoppingListRepository;
   offlineQueueRepo: IOfflineQueueRepository;
   syncQueueRepo: ISyncQueueRepository;
+  metadataRepo: IMetadataRepository;
 } {
   if (Platform.OS === "web") {
     return {
@@ -1401,6 +1856,7 @@ export function createRepositories(): {
       shoppingListRepo: new MemoryShoppingListRepository(),
       offlineQueueRepo: new MemoryOfflineQueueRepository(),
       syncQueueRepo: new MemorySyncQueueRepository(),
+      metadataRepo: new MemoryMetadataRepository(),
     };
   }
   return {
@@ -1408,5 +1864,6 @@ export function createRepositories(): {
     shoppingListRepo: new SqliteShoppingListRepository(),
     offlineQueueRepo: new SqliteOfflineQueueRepository(),
     syncQueueRepo: new SqliteSyncQueueRepository(),
+    metadataRepo: new SqliteMetadataRepository(),
   };
 }

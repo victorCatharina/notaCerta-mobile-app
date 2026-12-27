@@ -8,6 +8,7 @@ import {
   PeriodExportData,
   PeriodFilter,
   ProductAlias,
+  PulledReceiptBundle,
   Receipt,
   ReceiptItem,
   ReceiptPageQuery,
@@ -41,5 +42,15 @@ export interface IReceiptRepository {
     receipt: Receipt,
     items: ReceiptItem[]
   ): Promise<void>;
+  deleteReceiptById(receiptId: string): Promise<Receipt | null>;
+  applyPulledReceipts(
+    bundles: PulledReceiptBundle[]
+  ): Promise<{ applied: number; deleted: number }>;
   updateItemCategory(itemId: string, category: CategoryName): Promise<void>;
+}
+
+export interface IMetadataRepository {
+  init(): Promise<void>;
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
 }
